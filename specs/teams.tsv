@@ -1,0 +1,5 @@
+id	when	expect	file	dec
+ACP-TEAMS-001	a Teams app sends a reply and then a second one while its token is still valid	the token is asked of Microsoft Entra once, at the app's own tenant and for the Bot Framework scope, and both replies carry it	src/teams-connector.ts	
+ACP-TEAMS-002	a reply is sent into a conversation whose serviceUrl is not a Microsoft Bot Framework host	nothing is sent anywhere and the app's token is never asked for	src/teams-connector.ts	
+ACP-TEAMS-003	Microsoft Entra refuses the app's credentials	the error names the HTTP status and Entra's error code, and never the app's password	src/teams-connector.ts	
+ACP-TEAMS-004	the Bot Framework answers a reply with 401 once	a new token is asked for and the reply is sent again, once	src/teams-connector.ts	
