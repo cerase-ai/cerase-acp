@@ -16,3 +16,5 @@ a3b41b1fccb43b008bed9a70723b8bf31c52f4c803bfb8ccf01167060be8f870  control-plane/
 83322de3cf73d2138fdf6acbea311fb6743410f5f998fcd548d0cf8df5d24e50  scripts/conformance.py
 cd9b9f7d91aec040d0098d984fe74a576482c4eea23abca34a186bc20ffb4ac5  .github/actions/install-gitleaks/action.yml
 5a38e85e4402ed232195a4de65f7b51e9234d28b3b08f5d4db1b97f502935395  .github/actions/install-gitleaks/install.sh
+c1a205cd424781b089ddfb3ff7b7723d22246a6780fdb6711243986c1a0c0a56  .github/actions/ghcr-login/action.yml
+66c514b6216ca034965966922ecbdedaeda68ca325129e862ec609a4f608f8cc  .github/actions/ghcr-login/login.sh

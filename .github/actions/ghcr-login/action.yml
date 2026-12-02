@@ -1,0 +1,37 @@
+name: Log in to a registry
+description: >
+  Log in to a registry, and try a login that timed out again instead of failing
+  the run.
+
+# One slow answer from the registry used to fail a publish whose code had
+# nothing wrong, and the self-heal workflow does not retry a failed run.
+inputs:
+  registry:
+    description: The registry to log in to.
+    required: false
+    default: 'ghcr.io'
+  username:
+    description: The account name to log in with.
+    required: true
+  password:
+    description: The password or token to log in with.
+    required: true
+  tries:
+    description: How many times to try a login that timed out.
+    required: false
+    default: '5'
+  delay:
+    description: Seconds to wait before a retry, multiplied by the try number.
+    required: false
+    default: '10'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GHCR_LOGIN_REGISTRY: ${{ inputs.registry }}
+        GHCR_LOGIN_USERNAME: ${{ inputs.username }}
+        GHCR_LOGIN_PASSWORD: ${{ inputs.password }}
+        GHCR_LOGIN_TRIES: ${{ inputs.tries }}
+        GHCR_LOGIN_DELAY: ${{ inputs.delay }}
+      run: "${{ github.action_path }}/login.sh"
