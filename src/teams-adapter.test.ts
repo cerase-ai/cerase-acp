@@ -40,8 +40,8 @@ const PERSONAL_TEXT = "Ciao, mi prepari il riepilogo di oggi?";
 
 const AGENT: AgentConfig = {
   id: "agent-1",
-  // The console does not offer Teams as a channel yet, and the adapter never
-  // reads this field, so the fixture agent keeps a channel the schema knows.
+  // The adapter never reads `channel`, so the fixture agent keeps a channel the
+  // schema knows.
   channel: "web",
   allowed_users: [OWNER_ENTRY],
   cwd: "/home/agent/cerase/workspace",

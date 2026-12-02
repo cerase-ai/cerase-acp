@@ -69,6 +69,7 @@ credentials. Every chat channel accepts direct messages only.
 | `telegram` | `telegraf`, long polling; private chats only | the typing action (refreshed every 4 s), and the status line | documents, photos, voice, audio and video, up to 20 MB | no: the person is told the channel cannot carry the file |
 | `slack` | `@slack/bolt` in Socket Mode; `im` messages only | the status line | file shares, up to 1 GB | no, as above |
 | `workspace_chat` | Google Chat app per agent; webhook in, Chat REST API out | a 💬 message, rewritten to … once the answer is posted, which also carries the status line | yes | no, as above |
+| `teams` | the company's Azure bot on the Bot Framework; webhook in at `/teams/messages`, Bot Framework connector out | the typing indicator (refreshed every 3 s), and the status line | no, not yet | no, as above |
 | `web` | none: replies are discarded, and the console reads the conversation from opencode | the console shows the steps from the transcript | — | — |
 
 Every per-channel ceiling above is further capped by the console's file-size
@@ -402,8 +403,7 @@ one.
 ### Teams
 
 `src/teams-adapter.ts` is a Microsoft Teams adapter on the Bot Framework. An agent
-cannot name it yet: `channel` accepts only the channels the console offers, and the
-console does not offer Teams, so nothing in the bridge builds it. Once built:
+names it with `channel: teams` and its app in a `teams` block, below. Once built:
 
 - One Azure bot (a Microsoft app id, its password and its Entra tenant) serves one
   assistant or several. A message goes to the assistant whose `allowed_users` lists
@@ -580,18 +580,19 @@ Top-level keys:
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `id` | yes | — | Letters, digits and `-`, not starting with `-`; unique in the file. |
-| `channel` | no | `discord` | `discord`, `telegram`, `slack`, `workspace_chat` or `web`. |
+| `channel` | no | `discord` | `discord`, `telegram`, `slack`, `workspace_chat`, `teams` or `web`. |
 | `bot_token` | for `discord`, `telegram`, `slack` | — | Discord bot token, Telegram BotFather token, or Slack `xoxb-…` bot token. |
 | `slack_app_token` | for `slack` | — | Slack `xapp-…` app-level token, for Socket Mode. |
 | `workspace_chat` | for `workspace_chat` | — | The agent's Chat app, below. |
-| `allowed_users` | yes | — | Who may talk to the agent. Discord: user ID. Telegram: numeric user ID. Slack: `U…` member ID. Workspace Chat: email address, matched case-insensitively. Web: any identifier the console uses. An empty list admits nobody. |
+| `teams` | for `teams` | — | The company's Azure bot, below. |
+| `allowed_users` | yes | — | Who may talk to the agent. Discord: user ID. Telegram: numeric user ID. Slack: `U…` member ID. Workspace Chat: email address, matched case-insensitively. Teams: the person's Microsoft Entra object id, matched case-insensitively. Web: any identifier the console uses. An empty list admits nobody. |
 | `spawn.command`, `spawn.args` | yes | — | The command that starts one ACP child. Appliance: `docker` with `[exec, -i, cerase-<agent id>, opencode, acp]`. Local: `opencode` with `[acp]`. |
 | `cwd` | no | `/home/agent/cerase/workspace` | The session's working directory, as seen by the ACP child (inside the slot on an appliance). |
 | `mode` | no | `cerase` | The opencode mode, that is the primary agent, each session runs under. |
 | `model` | no | — | The `provider/model` pair the assistant runs on. Only a resumed session uses it, to be set back to this model. |
 
 A Discord, Telegram or Slack agent without its token fails the whole file's
-validation. A `workspace_chat` agent with a missing or malformed block does not:
+validation. A `workspace_chat` or `teams` agent with a missing or malformed block does not:
 that agent refuses to start and names the problem, and the others run.
 
 ### Session settings
@@ -628,6 +629,29 @@ agents:
 itself. Each, and the `token_uri` the key names, must be an `https` URL, or an
 `http` URL to a host name without a dot or to a loopback address; a value outside
 that rule keeps the agent from starting, and the log names the key and the value.
+
+### The `teams` block
+
+```yaml
+agents:
+  - id: agent-1
+    channel: teams
+    allowed_users: ["6b0c3f2e-1d4a-4c8e-9f51-0a2b3c4d5e6f"]
+    teams:
+      app_id: "11111111-2222-4333-8444-555555555555"
+      app_password: "<the client secret>"
+      tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+    spawn: { command: docker, args: [exec, -i, cerase-agent-1, opencode, acp] }
+```
+
+| Field | Description |
+|---|---|
+| `app_id` | The bot's Microsoft App ID, a GUID. It is the audience of every Bot Framework token the listener accepts for it. |
+| `app_password` | The client secret of the app registration. It is exchanged at start for a token, so a refused secret keeps the agent down with Entra's error code. |
+| `tenant_id` | The Microsoft Entra tenant the bot is registered in, a GUID. Activities from another tenant are dropped. |
+
+Several agents may carry the same block: one bot serves them all. A person's
+object id must then be in exactly one of their `allowed_users`.
 
 ## Environment variables
 

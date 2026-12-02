@@ -9,12 +9,12 @@ import type { AgentConfig, BridgeConfig } from "./config.js";
  *                            restarting the agent's adapter or killing
  *                            its ACP children.
  *  - `bot_token_or_spawn`  — channel, bot_token, slack_app_token,
- *                            spawn.command, spawn.args, cwd, mode, model or
- *                            the assistant's Workspace Chat app changed; the
- *                            adapter is stopped and a new one started, and
- *                            the agent's ACP children are killed (a session
- *                            is resumed by id, so the person sees at most a
- *                            slower first reply).
+ *                            spawn.command, spawn.args, cwd, mode, model, the
+ *                            assistant's Workspace Chat app or the assistant's
+ *                            Teams app changed; the adapter is stopped and a
+ *                            new one started, and the agent's ACP children are
+ *                            killed (a session is resumed by id, so the person
+ *                            sees at most a slower first reply).
  *  - `mixed`               — both classes of fields mutated in one
  *                            diff; the reloader treats this as
  *                            `bot_token_or_spawn` (superset).
@@ -95,7 +95,9 @@ function classifyMutation(prev: AgentConfig, next: AgentConfig): ModifiedClassif
     // project number and certificates and posts with its key to its API from
     // start() on, so any of them changing has to reach the adapter by
     // restarting it.
-    !sameWorkspaceChatApp(prev.workspace_chat, next.workspace_chat);
+    !sameWorkspaceChatApp(prev.workspace_chat, next.workspace_chat) ||
+    // The assistant's Teams app: the adapter holds its credentials and token from start().
+    !sameTeamsApp(prev.teams, next.teams);
 
   if (allowedUsersChanged && respawnFieldsChanged) return "mixed";
   if (respawnFieldsChanged) return "bot_token_or_spawn";
@@ -111,6 +113,11 @@ function sameWorkspaceChatApp(a: AgentConfig["workspace_chat"], b: AgentConfig["
     a.certificates_url === b.certificates_url &&
     a.api_root === b.api_root
   );
+}
+
+function sameTeamsApp(a: AgentConfig["teams"], b: AgentConfig["teams"]): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.app_id === b.app_id && a.app_password === b.app_password && a.tenant_id === b.tenant_id;
 }
 
 function setsEqual(a: string[], b: string[]): boolean {

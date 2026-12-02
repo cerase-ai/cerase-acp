@@ -197,6 +197,11 @@ describe("diffConfigs", () => {
       mode: "cerase",
       model: "cerase-litellm/core",
       workspace_chat: { project_number: "111111111111", credentials_path: "/var/cerase/a.json" },
+      teams: {
+        app_id: "11111111-2222-4333-8444-555555555555",
+        app_password: "not-a-real-password",
+        tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+      },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-a", "opencode", "acp"] },
     };
     const after: Omit<Required<AgentConfig>, "id"> = {
@@ -208,6 +213,11 @@ describe("diffConfigs", () => {
       mode: "maintainer",
       model: "cerase-litellm/pro",
       workspace_chat: { project_number: "222222222222", credentials_path: "/var/cerase/a.json" },
+      teams: {
+        app_id: "11111111-2222-4333-8444-555555555555",
+        app_password: "rotated-password",
+        tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+      },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-b", "opencode", "acp"] },
     };
     for (const field of Object.keys(after) as Array<keyof typeof after>) {

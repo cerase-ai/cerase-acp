@@ -31,6 +31,10 @@ const AgentIdSchema = z
 //                              `workspace_chat` block: project number and
 //                              key path. Checked when the adapter starts,
 //                              not here (see WorkspaceChatAppSchema).
+//   channel='teams'          → the company's Azure bot, in the assistant's
+//                              `teams` block: app id, app password and
+//                              tenant id. Checked when the adapter starts,
+//                              not here (see TeamsAppSchema).
 //   channel='web'            → NO credentials. A panel-only agent
 //                              (e.g. the maintainer assistant): turns arrive
 //                              via /internal/inject and the reply is read
@@ -42,8 +46,9 @@ const AgentIdSchema = z
 //   telegram → numeric chat_id (string)
 //   slack    → "U…" workspace user id
 //   workspace_chat → the user's Google Workspace email address
+//   teams    → the person's Microsoft Entra object id, matched case-insensitively
 //   web      → a synthetic, deterministic user id (e.g. "maintainer:<orgId>")
-export const ChatChannelSchema = z.enum(["discord", "telegram", "slack", "workspace_chat", "web"]);
+export const ChatChannelSchema = z.enum(["discord", "telegram", "slack", "workspace_chat", "teams", "web"]);
 export type ChatChannel = z.infer<typeof ChatChannelSchema>;
 
 // An assistant's own Google Chat app: every assistant on the channel is its own
@@ -69,6 +74,17 @@ const WorkspaceChatAppSchema = z.object({
   api_root: z.string().optional(),
 });
 export type WorkspaceChatAppConfig = z.infer<typeof WorkspaceChatAppSchema>;
+
+// The company's Azure bot, shared by every assistant carried on Teams. Every
+// field is optional here and checked by the adapter's start(), for the same
+// reason as the workspace_chat block: a requirement at this level would fail
+// the whole file, and with it every other agent and every reload.
+const TeamsAppSchema = z.object({
+  app_id: z.string().optional(),
+  app_password: z.string().optional(),
+  tenant_id: z.string().optional(),
+});
+export type TeamsAppConfig = z.infer<typeof TeamsAppSchema>;
 
 const AgentSchema = z
   .object({
@@ -113,6 +129,7 @@ const AgentSchema = z
     // resumed session keeps the model opencode restored.
     model: z.string().min(1).optional(),
     workspace_chat: WorkspaceChatAppSchema.optional(),
+    teams: TeamsAppSchema.optional(),
     spawn: z.object({
       command: z.string().min(1),
       args: z.array(z.string()),

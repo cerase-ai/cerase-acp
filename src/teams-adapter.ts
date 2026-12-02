@@ -24,9 +24,8 @@
 // last wrote from is kept in the state directory, so a reply after a restart
 // still lands where they are.
 //
-// Teams is not yet a channel an assistant may choose: the console does not offer
-// it and ChatChannelSchema follows the console's list, so nothing in the bridge
-// builds this adapter yet. Attachments, files and platform notices in Teams'
+// The console writes a `teams` block for each assistant carried on Teams, all
+// sharing the company's bot. Attachments, files and platform notices in Teams'
 // own form are not carried: sendFile, sendNotice and closeNotice are absent, so
 // the bridge falls back as it does for any adapter without them.
 

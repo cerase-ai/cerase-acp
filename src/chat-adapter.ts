@@ -1,7 +1,7 @@
 // The cross-channel adapter contract.
 //
 // Each channel implementation (discord, telegram, slack, workspace_chat,
-// web) returns a ChatAdapter. The bridge stores them in
+// teams, web) returns a ChatAdapter. The bridge stores them in
 // `Map<agentId, ChatAdapter>` and the dispatcher reaches the user via
 // `adapter.makeSendTarget(userId)`. Adding a channel means adding it to
 // ChatChannelSchema, one adapter file and one case in `createChatAdapter`.
@@ -14,6 +14,7 @@ import type { AgentConfig } from "./config.js";
 import type { Dispatcher } from "./dispatcher.js";
 import type { NoticeRef, PlatformNotice } from "./platform-notice.js";
 import type { ReachabilitySnapshot } from "./reachability.js";
+import type { TeamsApp } from "./teams-connector.js";
 
 /**
  * The outcome of a single delivery attempt to a chat channel. The adapter
@@ -280,6 +281,19 @@ export async function createChatAdapter(agent: AgentConfig, dispatcher: Dispatch
     case "workspace_chat": {
       const { createWorkspaceChatAdapter } = await import("./workspace-chat-adapter.js");
       return createWorkspaceChatAdapter(agent, dispatcher);
+    }
+    case "teams": {
+      const { createTeamsAdapter } = await import("./teams-adapter.js");
+      const block = agent.teams;
+      const app: TeamsApp | undefined =
+        block === undefined
+          ? undefined
+          : {
+              app_id: block.app_id ?? "",
+              app_password: block.app_password ?? "",
+              tenant_id: block.tenant_id ?? "",
+            };
+      return createTeamsAdapter(agent, dispatcher, app);
     }
     case "web": {
       // Console-only channel whose replies are discarded (maintainer assistant).
