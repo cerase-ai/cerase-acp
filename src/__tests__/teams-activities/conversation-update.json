@@ -1,0 +1,16 @@
+{
+  "membersAdded": [{ "id": "28:11111111-2222-4333-8444-555555555555" }],
+  "type": "conversationUpdate",
+  "timestamp": "2026-11-30T09:14:00.000Z",
+  "id": "f:fictional-conversation-update",
+  "channelId": "msteams",
+  "serviceUrl": "https://smba.trafficmanager.net/emea/",
+  "from": { "id": "29:1Fictional-User-Id-Mario-Rossi", "aadObjectId": "6b0c3f2e-1d4a-4c8e-9f51-0a2b3c4d5e6f" },
+  "conversation": {
+    "conversationType": "personal",
+    "tenantId": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+    "id": "a:1Fictional-Personal-Conversation-Id"
+  },
+  "recipient": { "id": "28:11111111-2222-4333-8444-555555555555", "name": "Luigi" },
+  "channelData": { "tenant": { "id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0" } }
+}

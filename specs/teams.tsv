@@ -3,3 +3,11 @@ ACP-TEAMS-001	a Teams app sends a reply and then a second one while its token is
 ACP-TEAMS-002	a reply is sent into a conversation whose serviceUrl is not a Microsoft Bot Framework host	nothing is sent anywhere and the app's token is never asked for	src/teams-connector.ts	
 ACP-TEAMS-003	Microsoft Entra refuses the app's credentials	the error names the HTTP status and Entra's error code, and never the app's password	src/teams-connector.ts	
 ACP-TEAMS-004	the Bot Framework answers a reply with 401 once	a new token is asked for and the reply is sent again, once	src/teams-connector.ts	
+ACP-TEAMS-005	a personal-chat message from the Entra user an assistant belongs to, recorded as "personal-message.json"	it is accepted and its text reaches that assistant under the owner's entry in its allowed users	src/teams-adapter.ts	
+ACP-TEAMS-006	a message in a group chat, recorded as "group-chat-message.json", and one in a team channel, recorded as "channel-message.json"	both are ignored: nothing reaches an assistant and nothing is sent	src/teams-adapter.ts	
+ACP-TEAMS-007	a personal-chat message from an Entra user no assistant of the app belongs to	the person receives the refusal and nothing reaches an assistant	src/teams-adapter.ts	
+ACP-TEAMS-008	a personal-chat message from a tenant that is not the Teams app's	it is ignored: nothing reaches an assistant and nothing is sent	src/teams-adapter.ts	
+ACP-TEAMS-009	an assistant answers a person who wrote to it in a personal chat	the answer is posted as a message into that conversation at its serviceUrl, under the app's token, after the last typing indicator	src/teams-adapter.ts	
+ACP-TEAMS-010	an assistant sends to a person who has never written to it on Teams	the send fails saying the person has to write to the assistant first, and nothing is sent	src/teams-adapter.ts	
+ACP-TEAMS-011	the bridge restarts and an assistant then sends to a person who wrote to it before the restart	the message is posted into the conversation the person last wrote from	src/teams-adapter.ts	
+ACP-TEAMS-012	a Teams assistant starts with an app whose credentials Microsoft Entra refuses	start fails naming the agent and Entra's error code, and no message is accepted for it	src/teams-adapter.ts	

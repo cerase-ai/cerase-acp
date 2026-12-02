@@ -398,6 +398,38 @@ goes to the space the person last wrote from, kept in
 wrote, the bridge uses the app's only direct-message space when it has exactly
 one.
 
+### Teams
+
+`src/teams-adapter.ts` is a Microsoft Teams adapter on the Bot Framework. An agent
+cannot name it yet: `channel` accepts only the channels the console offers, and the
+console does not offer Teams, so nothing in the bridge builds it. Once built:
+
+- One Azure bot (a Microsoft app id, its password and its Entra tenant) serves one
+  assistant or several. A message goes to the assistant whose `allowed_users` lists
+  the sender's Entra object id (`from.aadObjectId`, case-insensitive). Anybody else
+  gets the refusal, and so does an id listed by two assistants of the same bot.
+- Only personal chats reach an assistant. A message in a group chat or a team
+  channel, an activity from another tenant, and one whose `serviceUrl` is not a Bot
+  Framework or Teams host are dropped without an answer.
+- Replies, the typing indicator (refreshed every 3 s, ended by the first reply) and
+  the status line go to the Bot Framework connector at the conversation's
+  `serviceUrl`, under a client-credentials token of the bot's tenant for the
+  `https://api.botframework.com/.default` scope. The token is asked for at start,
+  so credentials Entra refuses keep the channel down with Entra's error code, and
+  it is never sent to a `serviceUrl` outside those hosts.
+- Replies are sent while the assistant writes, as on Discord, Telegram and Slack.
+- The conversation each person last wrote from is kept in `teams-conversations.json`
+  in the state directory, so a scheduled message or a reply after a restart reaches
+  them. A person who never wrote cannot be reached: Teams opens the conversation
+  with their first message.
+- Files in either direction, voice, and platform notices as Teams cards are not
+  carried yet. A notice arrives as its plain text, and a file the assistant attaches
+  is reported as not delivered.
+
+The HTTP listener in front of the adapter is not built. It has to verify each
+request's Bot Framework token for one of the app ids `teamsAppIds()` returns, and
+only then hand the activity to `receiveTeamsActivity`.
+
 ### Restarts and stops
 
 - **The slot restarts under a turn.** A turn whose `docker exec` child dies with
@@ -745,6 +777,7 @@ The source comments are the detailed documentation; the modules by topic:
 | A turn from message to notices; stop drain | `src/dispatcher.ts` |
 | ACP children, resume, watchdog, eviction | `src/session-manager.ts` |
 | Channels | `src/discord-adapter.ts`, `src/telegram-adapter.ts`, `src/slack-adapter.ts`, `src/workspace-chat-adapter.ts`, `src/web-adapter.ts` |
+| Teams, not yet selectable: the adapter, its Bot Framework client and its conversation store | `src/teams-adapter.ts`, `src/teams-connector.ts`, `src/teams-conversations.ts` |
 | Internal endpoints | `src/internal-server.ts` |
 | Configuration schema | `src/config.ts` |
 

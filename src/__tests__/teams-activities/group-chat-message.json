@@ -1,0 +1,33 @@
+{
+  "text": "<at>Luigi</at> ciao a tutti",
+  "textFormat": "plain",
+  "type": "message",
+  "timestamp": "2026-11-30T09:15:02.1234567Z",
+  "localTimestamp": "2026-11-30T10:15:02.1234567+01:00",
+  "id": "1764494103456",
+  "channelId": "msteams",
+  "serviceUrl": "https://smba.trafficmanager.net/emea/",
+  "from": {
+    "id": "29:1Fictional-User-Id-Mario-Rossi",
+    "name": "Mario Rossi",
+    "aadObjectId": "6b0c3f2e-1d4a-4c8e-9f51-0a2b3c4d5e6f"
+  },
+  "conversation": {
+    "isGroup": true,
+    "conversationType": "groupChat",
+    "tenantId": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+    "id": "19:fictional-group-chat@thread.v2"
+  },
+  "recipient": { "id": "28:11111111-2222-4333-8444-555555555555", "name": "Luigi" },
+  "entities": [
+    { "locale": "it-IT", "country": "IT", "platform": "Web", "timezone": "Europe/Rome", "type": "clientInfo" },
+    {
+      "mentioned": { "id": "28:11111111-2222-4333-8444-555555555555", "name": "Luigi" },
+      "text": "<at>Luigi</at>",
+      "type": "mention"
+    }
+  ],
+  "channelData": { "tenant": { "id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0" } },
+  "locale": "it-IT",
+  "localTimezone": "Europe/Rome"
+}
