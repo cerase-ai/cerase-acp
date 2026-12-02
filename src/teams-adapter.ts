@@ -10,8 +10,9 @@
 // An activity is trusted only when it comes from the app's own tenant and names
 // a service URL on a Bot Framework host, since the reply carries the app's
 // token there. The HTTP listener and the verification of each request's Bot
-// Framework token sit in front of receiveTeamsActivity and are not in this
-// file: it trusts the app id its caller has already verified.
+// Framework token sit in front of receiveTeamsActivity: teams-listener.ts owns
+// the route, opens when the first assistant starts and closes with the last,
+// so this file trusts the app id its caller has already verified.
 //
 // receiveTeamsActivity answers at once and the turn runs after it returns,
 // because the Bot Framework expects its request answered within seconds while a
@@ -36,6 +37,8 @@ import { makeLogger } from "./logger.js";
 import { messageStatusLine } from "./status-line.js";
 import { type ConversationRef, isTrustedServiceUrl, type TeamsApp, TeamsConnector } from "./teams-connector.js";
 import { TeamsConversations } from "./teams-conversations.js";
+import { startTeamsListener, TEAMS_MESSAGES_PATH, type TeamsListener } from "./teams-listener.js";
+import { BotFrameworkKeys } from "./teams-verify.js";
 import { TypingSessions } from "./typing-keepalive.js";
 
 const logger = makeLogger("cerase-acp.teams");
@@ -64,9 +67,51 @@ interface Route {
 // event rather than copied, so an allowlist changed by a reload applies at once.
 const ROUTES = new Map<string, Route>();
 
+// One listener for every app on the box, opened by the first started assistant
+// and closed with the last: the Bot Framework posts to one URL whichever bot
+// registration the activity is for, and the token names the app.
+let listener: TeamsListener | undefined;
+let listenerStarting: Promise<TeamsListener> | undefined;
+
 /** The app ids currently served, one per started assistant. */
 export function teamsAppIds(): string[] {
   return [...ROUTES.values()].map((route) => route.app.app_id);
+}
+
+/** The port the Teams listener is bound to, or undefined while it is closed. */
+export function teamsListenerPort(): number | undefined {
+  return listener?.port();
+}
+
+/** Opens the listener if it is not open yet, sharing one start between callers. */
+async function ensureListener(options: TeamsAdapterOptions): Promise<TeamsListener> {
+  if (listener !== undefined) return listener;
+  if (listenerStarting === undefined) {
+    listenerStarting = startTeamsListener(Number(process.env.TEAMS_PORT ?? "7477"), {
+      appIds: teamsAppIds,
+      receive: receiveTeamsActivity,
+      keys: new BotFrameworkKeys({ fetch: options.fetch, now: options.now }),
+      now: options.now,
+    }).then((started) => {
+      listener = started;
+      logger.info({ port: started.port(), path: TEAMS_MESSAGES_PATH }, "teams listener started");
+      return started;
+    });
+  }
+  const pending = listenerStarting;
+  try {
+    return await pending;
+  } finally {
+    if (listenerStarting === pending) listenerStarting = undefined;
+  }
+}
+
+/** Closes the listener once no assistant is served on it. */
+async function closeListenerIfUnused(): Promise<void> {
+  if (ROUTES.size > 0 || listener === undefined) return;
+  const open = listener;
+  listener = undefined;
+  await open.close();
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -171,7 +216,7 @@ export function createTeamsAdapter(
   return {
     agentId: agent.id,
     ready(): boolean {
-      return ROUTES.has(agent.id) && connector !== undefined;
+      return ROUTES.has(agent.id) && connector !== undefined && listener !== undefined;
     },
     async start(): Promise<void> {
       const missing = [
@@ -229,10 +274,18 @@ export function createTeamsAdapter(
           }
         },
       });
+      try {
+        await ensureListener(options);
+      } catch (err) {
+        ROUTES.delete(agent.id);
+        connector = undefined;
+        throw err;
+      }
     },
     async stop(): Promise<void> {
       ROUTES.delete(agent.id);
       connector = undefined;
+      await closeListenerIfUnused();
     },
     makeSendTarget(userId: string) {
       return async (chunk: string): Promise<DeliveryResult> => {

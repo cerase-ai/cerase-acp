@@ -33,6 +33,7 @@ Ports it listens on:
 | Port | Listener | When |
 |---|---|---|
 | 7475 (`WORKSPACE_CHAT_PORT`) | Workspace Chat webhook, `POST /chat/event` | while at least one `workspace_chat` agent is registered |
+| 7477 (`TEAMS_PORT`) | Teams messaging endpoint, `POST /teams/messages` | while at least one Teams assistant is started |
 | 7476 (`CERASE_ACP_INTERNAL_PORT`) | `/internal/inject`, `/internal/summarise`, `/internal/status`, `/healthz` | when `CERASE_ACP_INTERNAL_SECRET` is set |
 | 7474, on 127.0.0.1 | test injection, `/_test/inject` and `/_test/last-reply` | only when `BRIDGE_E2E_TEST=1`; never in production |
 
@@ -426,9 +427,33 @@ console does not offer Teams, so nothing in the bridge builds it. Once built:
   carried yet. A notice arrives as its plain text, and a file the assistant attaches
   is reported as not delivered.
 
-The HTTP listener in front of the adapter is not built. It has to verify each
-request's Bot Framework token for one of the app ids `teamsAppIds()` returns, and
-only then hand the activity to `receiveTeamsActivity`.
+The Bot Framework POSTs every activity of every Teams assistant on the machine to
+one address, `https://<appliance domain>/teams/messages`, which the Azure bot names as
+its messaging endpoint and the appliance's Traefik forwards unchanged to
+`:7477/teams/messages` (`src/teams-listener.ts`). The listener opens with the first
+Teams assistant that starts and closes with the last. Each request is checked
+(`src/teams-verify.ts`) before its body is read:
+
+- the `Authorization: Bearer` token is an RS256 JWT signed by a key the Bot Framework
+  publishes through its OpenID metadata
+  (`https://login.botframework.com/v1/.well-known/openidconfiguration`), and that key
+  is endorsed for `msteams`;
+- its issuer is `https://api.botframework.com`, its audience is the app id of a
+  started assistant (case-insensitive), and it is not expired, with five minutes of
+  tolerance for clocks that disagree;
+- then the activity's `serviceUrl` is exactly the token's `serviceurl` claim, and its
+  `channelId` is `msteams`.
+
+A request that fails any check is answered 401 with an empty body and reaches no
+assistant; the reason is in the log, never the token. A body that is not JSON gets 400,
+and any other method or path gets 404. A verified activity is handed to
+`receiveTeamsActivity` and answered 200 at once, because the Bot Framework waits only
+seconds and a turn takes longer.
+
+The keys are kept for the `max-age` the keys response declares, or one hour. A key id
+the kept keys do not list makes the listener fetch them again, at most once every five
+minutes, so a key Microsoft rotates in is found without accepting one it never
+published.
 
 ### Restarts and stops
 
@@ -616,6 +641,7 @@ that rule keeps the agent from starting, and the log names the key and the value
 | `CERASE_INTERNAL_SECRET` | unset | The bearer the bridge presents to the control-plane when `agents.yaml` has no `internal_bearer`. It is not `CERASE_ACP_INTERNAL_SECRET`, which is the one the bridge demands. |
 | `CERASE_CONTROL_PLANE_URL` | `http://cerase-control-plane:8000` | Where the control-plane's internal API is. |
 | `WORKSPACE_CHAT_PORT` | `7475` | Port of the Workspace Chat webhook listener. |
+| `TEAMS_PORT` | `7477` | Port of the Teams messaging endpoint. |
 | `CERASE_AGENT_WORKSPACE_ROOT` | `/home/agent/cerase/workspace` | The workspace directory inside a slot, for files in both directions. |
 | `CERASE_MAX_ATTACHMENT_MB` | `64` | File-size limit when `agents.yaml` has no `max_file_mb`. |
 | `CERASE_ACP_ADAPTER_RETRY_BASE_MS` | `5000` | First retry delay after an adapter fails to start. |
@@ -777,7 +803,7 @@ The source comments are the detailed documentation; the modules by topic:
 | A turn from message to notices; stop drain | `src/dispatcher.ts` |
 | ACP children, resume, watchdog, eviction | `src/session-manager.ts` |
 | Channels | `src/discord-adapter.ts`, `src/telegram-adapter.ts`, `src/slack-adapter.ts`, `src/workspace-chat-adapter.ts`, `src/web-adapter.ts` |
-| Teams, not yet selectable: the adapter, its Bot Framework client and its conversation store | `src/teams-adapter.ts`, `src/teams-connector.ts`, `src/teams-conversations.ts` |
+| Teams, not yet selectable: the adapter, its Bot Framework client, its conversation store, its endpoint and the token check | `src/teams-adapter.ts`, `src/teams-connector.ts`, `src/teams-conversations.ts`, `src/teams-listener.ts`, `src/teams-verify.ts` |
 | Internal endpoints | `src/internal-server.ts` |
 | Configuration schema | `src/config.ts` |
 
