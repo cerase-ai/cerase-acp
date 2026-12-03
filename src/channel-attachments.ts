@@ -158,3 +158,74 @@ export function extractWorkspaceChatAttachments(
   }
   return out;
 }
+
+/** A Teams attachment that can be downloaded: a personal-chat file or a pasted image. */
+export interface TeamsInboundFile {
+  name: string;
+  url: string;
+  kind: "file" | "image";
+}
+
+const TEAMS_FILE_CONTENT_TYPE = "application/vnd.microsoft.teams.file.download.info";
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+/** Whether a name already ends in an extension, so the file type is not appended twice. */
+function hasExtension(name: string): boolean {
+  return /\.[^./\\]+$/.test(name);
+}
+
+/** The name a pasted image takes when Teams gives none, from the subtype. */
+function teamsImageName(contentType: string): string {
+  switch (contentType.slice("image/".length).toLowerCase()) {
+    case "png":
+      return "image.png";
+    case "jpeg":
+      return "image.jpg";
+    case "gif":
+      return "image.gif";
+    case "webp":
+      return "image.webp";
+    default:
+      return "image";
+  }
+}
+
+/**
+ * Pull the downloadable attachments out of a Teams message. A file arrives as
+ * `application/vnd.microsoft.teams.file.download.info`, its `content.downloadUrl`
+ * carrying the short-lived credential; a pasted image arrives as `image/*`, its
+ * `contentUrl` a Bot Framework address. Everything else — the HTML twin of a
+ * pasted image, cards, a file consent card — is not a download. Any shape is
+ * tolerated, since the activity is raw JSON from the service.
+ */
+export function extractTeamsFiles(attachments: unknown): TeamsInboundFile[] {
+  if (!Array.isArray(attachments)) return [];
+  const out: TeamsInboundFile[] = [];
+  for (const item of attachments) {
+    const a = asRecord(item);
+    if (a === undefined) continue;
+    const contentType = typeof a.contentType === "string" ? a.contentType : "";
+    const content = asRecord(a.content);
+    if (contentType === TEAMS_FILE_CONTENT_TYPE) {
+      const downloadUrl = content?.downloadUrl;
+      if (typeof downloadUrl !== "string" || downloadUrl === "") continue;
+      let name = typeof a.name === "string" && a.name !== "" ? a.name : "file";
+      const fileType = content?.fileType;
+      if (!hasExtension(name) && typeof fileType === "string" && /^[A-Za-z0-9]{1,10}$/.test(fileType)) {
+        name = `${name}.${fileType}`;
+      }
+      out.push({ name, url: downloadUrl, kind: "file" });
+      continue;
+    }
+    if (contentType.startsWith("image/")) {
+      const contentUrl = a.contentUrl;
+      if (typeof contentUrl !== "string" || contentUrl === "") continue;
+      const name = typeof a.name === "string" && a.name !== "" ? a.name : teamsImageName(contentType);
+      out.push({ name, url: contentUrl, kind: "image" });
+    }
+  }
+  return out;
+}

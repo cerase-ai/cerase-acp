@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   discordNoticeMessages,
   googleChatNoticeMessage,
+  linkLine,
+  noticeHeading,
   noticeText,
   PLATFORM_COLOUR,
   PLATFORM_SENDER,
@@ -11,6 +13,7 @@ import {
   SLACK_NOTICE_ACTION_ID,
   slackNoticeMessage,
   splitAtLines,
+  teamsNoticeActivities,
   telegramClosedNoticeMessage,
   telegramNoticeMessages,
 } from "./platform-notice.js";
@@ -316,13 +319,41 @@ describe("a notice's reference, as the control-plane hands it back", () => {
       channel: "workspace_chat",
       name: "spaces/A/messages/B",
     });
+    expect(
+      parseNoticeRef({
+        channel: "teams",
+        serviceUrl: "https://smba.trafficmanager.net/emea/",
+        conversationId: "a:1Fictional-Personal-Conversation-Id",
+        activityId: "1764494105000",
+      }),
+    ).toEqual({
+      channel: "teams",
+      serviceUrl: "https://smba.trafficmanager.net/emea/",
+      conversationId: "a:1Fictional-Personal-Conversation-Id",
+      activityId: "1764494105000",
+    });
   });
 
-  it("refuses one with a part missing, or of a channel it does not know", () => {
+  it("refuses one with a part missing, of a channel it does not know, or from a host Teams does not use", () => {
     expect(parseNoticeRef({ channel: "discord", channelId: "1" })).toBeUndefined();
     expect(parseNoticeRef({ channel: "telegram", chatId: "42", messageId: "7" })).toBeUndefined();
     expect(parseNoticeRef({ channel: "workspace_chat", name: "spaces/A" })).toBeUndefined();
     expect(parseNoticeRef({ channel: "web", id: "x" })).toBeUndefined();
+    expect(
+      parseNoticeRef({
+        channel: "teams",
+        serviceUrl: "https://attacker.example.com/",
+        conversationId: "a:1Fictional-Personal-Conversation-Id",
+        activityId: "1764494105000",
+      }),
+    ).toBeUndefined();
+    expect(
+      parseNoticeRef({
+        channel: "teams",
+        serviceUrl: "https://smba.trafficmanager.net/emea/",
+        conversationId: "a:1Fictional-Personal-Conversation-Id",
+      }),
+    ).toBeUndefined();
     expect(parseNoticeRef(null)).toBeUndefined();
   });
 });
@@ -351,5 +382,53 @@ describe("a closed notice keeps what it said, and its button says how it ended",
     const html = telegramClosedNoticeMessage(notice, "✓ Approvata");
     expect(html).toContain("<blockquote>");
     expect(html).not.toContain(notice.link.url);
+  });
+});
+
+describe("Teams: Adaptive Cards, and a summary a notification can show", () => {
+  type Card = {
+    body?: Array<{ type?: string; text?: string; inlines?: Array<{ type?: string; text?: string }> }>;
+    actions?: unknown;
+  };
+
+  function cardOf(activity: Record<string, unknown> | undefined): Card | undefined {
+    const attachments = activity?.attachments as Array<{ content?: Card }> | undefined;
+    return attachments?.[0]?.content;
+  }
+
+  it("cuts a long notice's summary to 1,000 characters, opening with the heading and ending with the address", () => {
+    const body = Array.from({ length: 100 }, (_, index) => `riga ${index} ${"x".repeat(40)}`).join("\n");
+    const notice: PlatformNotice = { ...APPROVAL, body };
+    const [first] = teamsNoticeActivities(notice);
+    const summary = String(first!.summary);
+
+    expect(summary.length).toBeLessThanOrEqual(1000);
+    expect(summary.startsWith(noticeHeading(notice))).toBe(true);
+    expect(summary.endsWith(linkLine(notice.link!))).toBe(true);
+    expect(summary).toContain("…");
+  });
+
+  it("closes a notice with no link by ending the last card's body, with no actions", () => {
+    const notice: PlatformNotice = { title: "Trascrizione non riuscita", body: "testo" };
+    const activities = teamsNoticeActivities(notice, "Scaduta");
+    const card = cardOf(activities[activities.length - 1]);
+    const body = card?.body ?? [];
+
+    expect(card?.actions).toEqual([]);
+    expect(body[body.length - 1]).toEqual({
+      type: "TextBlock",
+      text: "Scaduta",
+      isSubtle: true,
+      wrap: true,
+    });
+  });
+
+  it("keeps a body line's markdown and HTML verbatim in its text run", () => {
+    const line = "**bold** e <b>grassetto</b>";
+    const [activity] = teamsNoticeActivities({ ...APPROVAL, body: line });
+    const card = cardOf(activity);
+    const runs = (card?.body ?? []).flatMap((block) => block.inlines ?? []);
+
+    expect(runs.some((run) => run.type === "TextRun" && run.text === line)).toBe(true);
   });
 });

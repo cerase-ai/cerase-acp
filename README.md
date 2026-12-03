@@ -69,13 +69,14 @@ credentials. Every chat channel accepts direct messages only.
 | `telegram` | `telegraf`, long polling; private chats only | the typing action (refreshed every 4 s), and the status line | documents, photos, voice, audio and video, up to 20 MB | no: the person is told the channel cannot carry the file |
 | `slack` | `@slack/bolt` in Socket Mode; `im` messages only | the status line | file shares, up to 1 GB | no, as above |
 | `workspace_chat` | Google Chat app per agent; webhook in, Chat REST API out | a 💬 message, rewritten to … once the answer is posted, which also carries the status line | yes | no, as above |
-| `teams` | the company's Azure bot on the Bot Framework; webhook in at `/teams/messages`, Bot Framework connector out | the typing indicator (refreshed every 3 s), and the status line | no, not yet | no, as above |
+| `teams` | the company's Azure bot on the Bot Framework; webhook in at `/teams/messages`, Bot Framework connector out | the typing indicator (refreshed every 3 s), and the status line | files and pasted images | no, as above |
 | `web` | none: replies are discarded, and the console reads the conversation from opencode | the console shows the steps from the transcript | — | — |
 
 Every per-channel ceiling above is further capped by the console's file-size
 limit (see `max_file_mb`). A file over the limit is refused from the size the
 channel reports, before it is downloaded, and the person is told the size, the
-limit and what to send instead.
+limit and what to send instead. Teams reports no size, so its download stops at
+the limit and the person is told the file was over it.
 
 Replies on Discord, Telegram and Slack are sent while the assistant writes, in
 groups of sentences, cut at 2,000 characters with ` ⏎` ending every part but the
@@ -286,9 +287,9 @@ approval to give, a link to connect an account or set a password, a meeting the
 assistant waits in or has transcribed, a failure. They arrive on
 `/internal/inject` with a `notice` and never start a turn. Each channel shows
 one in its own box, signed «Cerase», with the link in a button: a Discord embed,
-Slack blocks, a Google Chat card, and on Telegram a quoted block under a bold
-heading. The address is spelled out wherever a button cannot be shown: the text
-of a Slack or Google Chat notification, a link Discord or Telegram refuses as a
+Slack blocks, a Google Chat card, a Teams Adaptive Card, and on Telegram a quoted
+block under a bold heading. The address is spelled out wherever a button cannot
+be shown: the text of a Slack, Google Chat or Teams notification, a link Discord or Telegram refuses as a
 button, and the console's own transport, which receives the notice as text.
 Rendering: `src/platform-notice.ts`.
 
@@ -423,9 +424,24 @@ names it with `channel: teams` and its app in a `teams` block, below. Once built
   in the state directory, so a scheduled message or a reply after a restart reaches
   them. A person who never wrote cannot be reached: Teams opens the conversation
   with their first message.
-- Files in either direction, voice, and platform notices as Teams cards are not
-  carried yet. A notice arrives as its plain text, and a file the assistant attaches
-  is reported as not delivered.
+- A file the person attaches arrives as a
+  `application/vnd.microsoft.teams.file.download.info` attachment, and is fetched
+  from its `downloadUrl` with no token: that address carries its own short-lived
+  `tempauth` credential, which never reaches a log line. An address without
+  `tempauth` is not fetched, because Microsoft does not accept a token obtained with
+  a client secret for files. An image pasted into a message is fetched from its
+  Bot Framework `contentUrl` under the bot's token, and never from the `<img>` of
+  the HTML copy beside it. Either download follows a redirect only on the same
+  origin and stops at the file-size limit. Stored files reach the assistant in
+  `[Uploaded files: …]`, as on the other channels.
+  <https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4>,
+  <https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images>
+- Microsoft documents no voice message reaching a bot in a personal chat. An audio
+  file the person attaches is stored under its name and transcribed like a voice
+  message on the other channels.
+- A platform notice is an Adaptive Card (`teamsNoticeActivities`), and closing it
+  replaces the card in place with its button reading how the notice ended. A file
+  the assistant attaches is reported as not delivered.
 
 The Bot Framework POSTs every activity of every Teams assistant on the machine to
 one address, `https://<appliance domain>/teams/messages`, which the Azure bot names as

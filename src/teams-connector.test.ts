@@ -51,6 +51,7 @@ interface RecordedCall {
   method: string;
   headers: Headers;
   body: string | null;
+  redirect: RequestInit["redirect"];
 }
 
 type Answer = (call: RecordedCall, index: number) => Response;
@@ -65,6 +66,7 @@ function fakeFetch(answer: Answer) {
       method,
       headers: new Headers(init?.headers),
       body: typeof init?.body === "string" ? init.body : null,
+      redirect: init?.redirect,
     };
     calls.push(call);
     return answer(call, calls.length - 1);
@@ -368,5 +370,68 @@ describe("isTrustedServiceUrl", () => {
 
   it.each([...UNTRUSTED_SERVICE_URLS, "https://botframework.com.evil.example/"])("refuses %s", (url) => {
     expect(isTrustedServiceUrl(url)).toBe(false);
+  });
+});
+
+describe("Teams connector: downloading a file without a token", () => {
+  const FILE_URL = "https://files.example.test/download?tempauth=secret-value";
+
+  it("follows at most three same-origin redirects", async () => {
+    const { fake, connector } = connectorWith(
+      () => new Response(null, { status: 302, headers: { location: "/again?tempauth=secret-value" } }),
+    );
+
+    const error = await connector
+      .download(FILE_URL, { maxBytes: 1024, withToken: false })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(TeamsApiError);
+    expect((error as TeamsApiError).httpStatus).toBe(302);
+    expect(fake.calls).toHaveLength(4);
+    expect(fake.calls.every((call) => call.redirect === "manual")).toBe(true);
+  });
+
+  it("refuses a redirect with no Location and one that is not 2xx, naming the status", async () => {
+    const noLocation = connectorWith(() => new Response(null, { status: 302 }));
+    const noLocationError = await noLocation.connector
+      .download(FILE_URL, { maxBytes: 1024, withToken: false })
+      .catch((caught: unknown) => caught);
+    expect(noLocationError).toBeInstanceOf(TeamsApiError);
+    expect((noLocationError as TeamsApiError).httpStatus).toBe(302);
+
+    const notFound = connectorWith(() => new Response(null, { status: 404 }));
+    const notFoundError = await notFound.connector
+      .download(FILE_URL, { maxBytes: 1024, withToken: false })
+      .catch((caught: unknown) => caught);
+    expect(notFoundError).toBeInstanceOf(TeamsApiError);
+    expect((notFoundError as TeamsApiError).httpStatus).toBe(404);
+  });
+
+  it("accepts a tempauth parameter whatever its casing, and sends no authorization header", async () => {
+    const { fake, connector } = connectorWith(() => new Response("ok", { status: 200 }));
+
+    const bytes = await connector.download("https://files.example.test/download?TempAuth=secret-value", {
+      maxBytes: 1024,
+      withToken: false,
+    });
+
+    expect(bytes.toString("utf8")).toBe("ok");
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]!.headers.get("authorization")).toBeNull();
+    expect(fake.calls[0]!.redirect).toBe("manual");
+  });
+
+  it("names the host but never the tempauth value in an error", async () => {
+    const { connector } = connectorWith(() => new Response(null, { status: 500 }));
+
+    const error = await connector
+      .download(FILE_URL, { maxBytes: 1024, withToken: false })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(TeamsApiError);
+    const message = (error as Error).message;
+    expect(message).toContain("files.example.test");
+    expect(message).not.toContain("secret-value");
+    expect(message).not.toContain("/download");
   });
 });

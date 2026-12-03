@@ -160,17 +160,29 @@ function megabytes(sizeBytes: number, lang: SupportedLang): string {
  *
  * Each file is named with its size, and the cap reported is the EFFECTIVE
  * per-channel one, so the reader sees how far over the file was and the
- * ceiling that actually bound rather than the console's limit. It ends with
- * the three ways to send the same thing within the limit.
+ * ceiling that actually bound rather than the console's limit. A file whose
+ * download was stopped at the cap has no size to name, so it is named alone.
+ * It ends with the three ways to send the same thing within the limit.
  */
 export function oversizeUploadNotice(
-  files: Array<{ name: string; sizeBytes: number }>,
+  files: Array<{ name: string; sizeBytes?: number }>,
   capMb: number,
   lang: SupportedLang,
 ): string {
   if (files.length === 1) {
     const [file] = files;
     const name = `«${file!.name}»`;
+    if (file!.sizeBytes === undefined) {
+      return pick(
+        {
+          it: `${name} supera il limite di ${capMb} MB, quindi non l'ho ricevuto. Mandamelo più leggero, diviso in parti o esportato in PDF e lo guardo subito.`,
+          en: `${name} is over the ${capMb} MB limit, so it did not reach me. Send it smaller, split into parts or exported to PDF and I will look at it right away.`,
+          es: `${name} supera el límite de ${capMb} MB, así que no me ha llegado. Mándamelo más ligero, dividido en partes o exportado a PDF y lo miro enseguida.`,
+          fr: `${name} dépasse la limite de ${capMb} Mo, donc il ne m'est pas parvenu. Envoie-le plus léger, découpé en plusieurs parties ou exporté en PDF et je le regarde tout de suite.`,
+        },
+        lang,
+      );
+    }
     const size = megabytes(file!.sizeBytes, lang);
     return pick(
       {
@@ -182,7 +194,9 @@ export function oversizeUploadNotice(
       lang,
     );
   }
-  const listed = files.map((f) => `«${f.name}» (${megabytes(f.sizeBytes, lang)})`).join(", ");
+  const listed = files
+    .map((f) => (f.sizeBytes === undefined ? `«${f.name}»` : `«${f.name}» (${megabytes(f.sizeBytes, lang)})`))
+    .join(", ");
   return pick(
     {
       it: `${listed} superano il limite di ${capMb} MB, quindi non li ho ricevuti. Mandameli più leggeri, divisi in parti o esportati in PDF e li guardo subito.`,

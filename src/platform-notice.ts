@@ -6,9 +6,9 @@
 // Sent as plain text, beside the assistant's own messages and in the same
 // typeface, «Matilde chiede la tua approvazione» read as if Matilde had said
 // it. So each channel shows a notice in its own box: a Discord embed, Slack
-// blocks, a Google Chat card, and on Telegram a quoted block under a bold
-// heading. Each names the platform as its sender, and carries its link in a
-// button.
+// blocks, a Google Chat card, a Teams Adaptive Card, and on Telegram a quoted
+// block under a bold heading. Each names the platform as its sender, and
+// carries its link in a button.
 //
 // The address stays reachable wherever a button cannot be shown: in the plain
 // text a channel puts in a notification, in a URL the channel would refuse as
@@ -16,6 +16,8 @@
 //
 // The messages the bridge itself writes, in the assistant's voice, are in
 // platform-notices.ts and are not these.
+
+import { isTrustedServiceUrl } from "./teams-connector.js";
 
 /** The name a notice is signed with, on every channel. */
 export const PLATFORM_SENDER = "Cerase";
@@ -48,7 +50,8 @@ export type NoticeRef =
   | { channel: "discord"; channelId: string; messageId: string }
   | { channel: "slack"; channelId: string; ts: string }
   | { channel: "telegram"; chatId: string; messageId: number }
-  | { channel: "workspace_chat"; name: string };
+  | { channel: "workspace_chat"; name: string }
+  | { channel: "teams"; serviceUrl: string; conversationId: string; activityId: string };
 
 /** The reference a `/internal/notice/close` body carries, or undefined when the value is not one. */
 export function parseNoticeRef(value: unknown): NoticeRef | undefined {
@@ -77,6 +80,14 @@ export function parseNoticeRef(value: unknown): NoticeRef | undefined {
     case "workspace_chat": {
       const name = text("name");
       return name?.includes("/messages/") ? { channel: "workspace_chat", name } : undefined;
+    }
+    case "teams": {
+      const serviceUrl = text("serviceUrl");
+      const conversationId = text("conversationId");
+      const activityId = text("activityId");
+      return serviceUrl && conversationId && activityId && isTrustedServiceUrl(serviceUrl)
+        ? { channel: "teams", serviceUrl, conversationId, activityId }
+        : undefined;
     }
     default:
       return undefined;
@@ -431,6 +442,134 @@ export function telegramClosedNoticeKeyboard(
   closed: string,
 ): Array<Array<{ text: string; url: string }>> {
   return notice.link ? [[{ text: closed, url: notice.link.url }]] : [];
+}
+
+// ── Teams ──────────────────────────────────────────────────────────────────
+
+const TEAMS_SUMMARY_MAX = 1000;
+const TEAMS_ACTIVITY_MAX_BYTES = 20_000;
+const TEAMS_CARD_SCHEMA = "http://adaptivecards.io/schemas/adaptive-card.json";
+const TEAMS_ADAPTIVE_CARD_TYPE = "application/vnd.microsoft.card.adaptive";
+
+/**
+ * What a notification shows for a Teams notice. A notification shows only the
+ * start of a long text, so a notice over 1,000 characters is the heading, the
+ * start of the body and an ellipsis, then the address spelled out and how the
+ * notice ended:
+ * the address is the one thing the person may need to act on, and it must not
+ * be the part that is cut. A link line longer than the cap is kept whole.
+ */
+function teamsNoticeSummary(notice: PlatformNotice, closed?: string): string {
+  const full = closed === undefined ? noticeText(notice) : `${noticeText(notice)}\n${closed}`;
+  if (full.length <= TEAMS_SUMMARY_MAX) return full;
+  const heading = noticeHeading(notice);
+  const tailParts = [notice.link ? linkLine(notice.link) : undefined, closed].filter(
+    (part): part is string => part !== undefined && part !== "",
+  );
+  const tail = tailParts.length === 0 ? "" : `\n${tailParts.join("\n")}`;
+  const available = TEAMS_SUMMARY_MAX - heading.length - 1 - tail.length - 1;
+  if (available <= 0) return `${heading}${tail}`;
+  return `${heading}\n${notice.body.trim().slice(0, available)}…${tail}`;
+}
+
+/** A body line as a rich-text run: Adaptive Cards never reads a TextRun as markdown. */
+function teamsBodyBlock(text: string): Record<string, unknown> {
+  return { type: "RichTextBlock", inlines: [{ type: "TextRun", text }] };
+}
+
+/**
+ * The notice as Teams activities, each carrying one Adaptive Card. A card names
+ * the platform as its sender, so it cannot be read as the assistant's own
+ * message, and its last card keeps the link in an Action.OpenUrl button: closed,
+ * that button reads how the notice ended and still opens the page that shows
+ * what was decided. Teams refuses a bot message past its size limit, so each
+ * activity is kept under 20,000 bytes and a long body continues across cards,
+ * every line kept once.
+ */
+export function teamsNoticeActivities(notice: PlatformNotice, closed?: string): Array<Record<string, unknown>> {
+  const summary = teamsNoticeSummary(notice, closed);
+  const actions: Array<Record<string, unknown>> = notice.link
+    ? [{ type: "Action.OpenUrl", title: closed ?? notice.link.label, url: notice.link.url }]
+    : [];
+  // A notice with no link says how it ended in the last card's body, under the
+  // text. Every card is measured with these reserved, so the last one still
+  // fits after they are added.
+  const closedBlock: Record<string, unknown> | undefined =
+    notice.link === undefined && closed !== undefined
+      ? { type: "TextBlock", text: closed, isSubtle: true, wrap: true }
+      : undefined;
+  const activityFor = (body: Array<Record<string, unknown>>, cardActions: Array<Record<string, unknown>>) => {
+    const card = {
+      type: "AdaptiveCard",
+      $schema: TEAMS_CARD_SCHEMA,
+      version: "1.2",
+      body,
+      actions: cardActions,
+    };
+    return {
+      type: "message",
+      summary,
+      attachments: [{ contentType: TEAMS_ADAPTIVE_CARD_TYPE, content: card }],
+    };
+  };
+  const bodyFor = (first: boolean, lines: string[], last: boolean): Array<Record<string, unknown>> => {
+    const body: Array<Record<string, unknown>> = [];
+    if (first) {
+      body.push({ type: "TextBlock", text: PLATFORM_SENDER, isSubtle: true, size: "Small", wrap: true });
+      body.push({
+        type: "RichTextBlock",
+        inlines: [{ type: "TextRun", text: notice.title, weight: "Bolder", size: "Medium" }],
+      });
+    }
+    for (const line of lines) body.push(teamsBodyBlock(line));
+    if (last && closedBlock !== undefined) body.push(closedBlock);
+    return body;
+  };
+  // Measuring a card as if it were the last one keeps room for the button and
+  // the closed line on every card; the cards that are not last only get smaller.
+  const sizeOf = (first: boolean, lines: string[]): number =>
+    Buffer.byteLength(JSON.stringify(activityFor(bodyFor(first, lines, true), notice.link ? actions : [])), "utf8");
+
+  const trimmed = notice.body.trim();
+  const lines = trimmed === "" ? [] : trimmed.split("\n").filter((line) => line !== "");
+  const units: string[] = [];
+  for (const line of lines) {
+    if (sizeOf(true, [line]) < TEAMS_ACTIVITY_MAX_BYTES) {
+      units.push(line);
+      continue;
+    }
+    // A single line longer than a card can hold is cut at line ends where it
+    // can be, and inside the line where it cannot, every character kept.
+    let max = 1000;
+    let pieces = splitAtLines(line, max);
+    while (max > 1 && !pieces.every((piece) => sizeOf(true, [piece]) < TEAMS_ACTIVITY_MAX_BYTES)) {
+      max = Math.floor(max / 2);
+      pieces = splitAtLines(line, max);
+    }
+    units.push(...pieces);
+  }
+
+  const cards: Array<{ first: boolean; lines: string[] }> = [];
+  let current: string[] = [];
+  let first = true;
+  for (const unit of units) {
+    if (sizeOf(first, [...current, unit]) < TEAMS_ACTIVITY_MAX_BYTES) {
+      current.push(unit);
+      continue;
+    }
+    if (current.length > 0) {
+      cards.push({ first, lines: current });
+      current = [];
+      first = false;
+    }
+    current = [unit];
+  }
+  if (current.length > 0 || cards.length === 0) cards.push({ first, lines: current });
+
+  return cards.map((card, index) => {
+    const last = index === cards.length - 1;
+    return activityFor(bodyFor(card.first, card.lines, last), last ? actions : []);
+  });
 }
 
 function truncate(text: string, max: number): string {

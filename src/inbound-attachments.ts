@@ -17,14 +17,15 @@ const logger = makeLogger("cerase-acp.attachments");
 const MB = 1024 * 1024;
 
 /** The chat channels that ingest inbound attachments (the web panel doesn't). */
-export type Channel = "discord" | "telegram" | "slack" | "workspace-chat";
+export type Channel = "discord" | "telegram" | "slack" | "workspace-chat" | "teams";
 
 /**
  * Each channel's real platform ceiling for an inbound file, in MB. The
  * EFFECTIVE cap is `min(the console's limit, this)`. Discord caps DM uploads at
  * ~25 MB; Telegram's Bot API getFile download tops out at 20 MB (the LOWEST of
  * the lot — lower than Discord); Slack allows up to ~1 GB. A channel with no
- * entry here, Workspace Chat, falls back to the console's limit alone.
+ * entry here, Workspace Chat and Teams, falls back to the console's limit
+ * alone: Microsoft states no ceiling for a bot's download.
  */
 const CHANNEL_MAX_MB: Partial<Record<Channel, number>> = { discord: 25, telegram: 20, slack: 1024 };
 
@@ -46,7 +47,19 @@ export interface InboundFile {
 }
 
 /** Injectable for tests: GET a URL → bytes. Defaults to global fetch. */
-export type UrlFetcher = (url: string, headers?: Record<string, string>) => Promise<Buffer>;
+export type UrlFetcher = (url: string, headers?: Record<string, string>, maxBytes?: number) => Promise<Buffer>;
+
+/**
+ * A fetcher refused a file for its size. `sizeBytes` is the size the server
+ * declared, or undefined when the fetcher stopped reading at the cap and the
+ * size is unknown.
+ */
+export class InboundTooLarge extends Error {
+  constructor(readonly sizeBytes: number | undefined) {
+    super("inbound file exceeds the size cap");
+    this.name = "InboundTooLarge";
+  }
+}
 
 /**
  * A file the ingest refused because it exceeded
@@ -56,8 +69,11 @@ export type UrlFetcher = (url: string, headers?: Record<string, string>) => Prom
 export interface RejectedFile {
   /** Original filename as the channel reported it. */
   name: string;
-  /** The fetched size that blew the cap, in bytes. */
-  sizeBytes: number;
+  /**
+   * The fetched size that blew the cap, in bytes, or undefined when the
+   * download was stopped at the cap and the size is unknown.
+   */
+  sizeBytes?: number;
   /** Why it was refused. Only `oversize` today; an enum for future reasons. */
   reason: "oversize";
 }
@@ -84,13 +100,18 @@ export interface IngestOptions {
   headers?: Record<string, string>;
 }
 
-const realFetcher: UrlFetcher = async (url, headers) => {
+const realFetcher: UrlFetcher = async (url, headers, _maxBytes) => {
   const res = await fetch(url, headers ? { headers } : undefined);
   if (!res.ok) {
     throw new Error(`attachment fetch failed: HTTP ${res.status}`);
   }
   return Buffer.from(await res.arrayBuffer());
 };
+
+/** The cap in force for a channel: min(the console's limit, its platform ceiling). */
+function effectiveMaxBytes(channel: Channel, opts?: IngestOptions): number {
+  return Math.min(opts?.maxBytes ?? fileLimitMb() * MB, effectiveMaxMb(channel) * MB);
+}
 
 /**
  * Sanitise a channel-supplied filename to its safe basename: strip any
@@ -119,8 +140,7 @@ async function storeInbound(
 ): Promise<IngestResult> {
   // The effective cap is the lower of the console's limit (or an explicit
   // per-call override) and this channel's platform ceiling.
-  const channelBytes = effectiveMaxMb(channel) * MB;
-  const maxBytes = Math.min(opts?.maxBytes ?? fileLimitMb() * MB, channelBytes);
+  const maxBytes = effectiveMaxBytes(channel, opts);
   const now = opts?.now ?? (() => Date.now());
   const stamp = now();
 
@@ -149,6 +169,14 @@ async function storeInbound(
       await writeAgentWorkspaceFile(containerName, relPath, bytes, { maxBytes, writer: opts?.writer });
       stored.push(relPath);
     } catch (err) {
+      if (err instanceof InboundTooLarge) {
+        logger.warn(
+          { containerName, name: item.name, size: err.sizeBytes },
+          "inbound attachment over cap — rejected while downloading",
+        );
+        rejected.push({ name: item.name, sizeBytes: err.sizeBytes, reason: "oversize" });
+        continue;
+      }
       logger.warn({ err, containerName, name: item.name }, "inbound attachment fetch/write failed — skipped");
     }
   }
@@ -167,9 +195,10 @@ export async function ingestInboundAttachments(
   opts?: IngestOptions,
 ): Promise<IngestResult> {
   const fetcher = opts?.fetcher ?? realFetcher;
+  const maxBytes = effectiveMaxBytes(channel, opts);
   return storeInbound(
     containerName,
-    files.map((f) => ({ name: f.name, sizeBytes: f.sizeBytes, get: () => fetcher(f.url, opts?.headers) })),
+    files.map((f) => ({ name: f.name, sizeBytes: f.sizeBytes, get: () => fetcher(f.url, opts?.headers, maxBytes) })),
     channel,
     opts,
   );

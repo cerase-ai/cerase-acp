@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractSlackFiles,
+  extractTeamsFiles,
   extractTelegramFiles,
   extractWorkspaceChatAttachments,
   type TelegramMessageLike,
@@ -75,5 +76,83 @@ describe("extractWorkspaceChatAttachments", () => {
     expect(extractWorkspaceChatAttachments({ attachment: [fromDrive] })).toEqual([]);
     const textOnly: WorkspaceChatMessageLike & { text: string } = { text: "hi" };
     expect(extractWorkspaceChatAttachments(textOnly)).toEqual([]);
+  });
+});
+
+describe("extractTeamsFiles", () => {
+  it("reads a personal-chat file from its downloadUrl", () => {
+    expect(
+      extractTeamsFiles([
+        {
+          contentType: "application/vnd.microsoft.teams.file.download.info",
+          name: "preventivo.pdf",
+          content: { downloadUrl: "https://x.example/download?tempauth=t", fileType: "pdf" },
+        },
+      ]),
+    ).toEqual([{ name: "preventivo.pdf", url: "https://x.example/download?tempauth=t", kind: "file" }]);
+  });
+
+  it("appends the file type when the name has no extension, and falls back to file", () => {
+    expect(
+      extractTeamsFiles([
+        {
+          contentType: "application/vnd.microsoft.teams.file.download.info",
+          name: "preventivo",
+          content: { downloadUrl: "https://x.example/download", fileType: "pdf" },
+        },
+      ]),
+    ).toEqual([{ name: "preventivo.pdf", url: "https://x.example/download", kind: "file" }]);
+    expect(
+      extractTeamsFiles([
+        {
+          contentType: "application/vnd.microsoft.teams.file.download.info",
+          content: { downloadUrl: "https://x.example/download", fileType: "docx" },
+        },
+      ]),
+    ).toEqual([{ name: "file.docx", url: "https://x.example/download", kind: "file" }]);
+    expect(
+      extractTeamsFiles([
+        {
+          contentType: "application/vnd.microsoft.teams.file.download.info",
+          name: "preventivo",
+          content: { downloadUrl: "https://x.example/download", fileType: "not an extension!" },
+        },
+      ]),
+    ).toEqual([{ name: "preventivo", url: "https://x.example/download", kind: "file" }]);
+  });
+
+  it("reads a pasted image from its contentUrl and names it from the subtype", () => {
+    expect(extractTeamsFiles([{ contentType: "image/png", contentUrl: "https://x.example/img" }])).toEqual([
+      { name: "image.png", url: "https://x.example/img", kind: "image" },
+    ]);
+    expect(extractTeamsFiles([{ contentType: "image/jpeg", contentUrl: "https://x.example/img" }])).toEqual([
+      { name: "image.jpg", url: "https://x.example/img", kind: "image" },
+    ]);
+    expect(extractTeamsFiles([{ contentType: "image/gif", contentUrl: "https://x.example/img" }])).toEqual([
+      { name: "image.gif", url: "https://x.example/img", kind: "image" },
+    ]);
+    expect(extractTeamsFiles([{ contentType: "image/webp", contentUrl: "https://x.example/img" }])).toEqual([
+      { name: "image.webp", url: "https://x.example/img", kind: "image" },
+    ]);
+    expect(extractTeamsFiles([{ contentType: "image/svg+xml", contentUrl: "https://x.example/img" }])).toEqual([
+      { name: "image", url: "https://x.example/img", kind: "image" },
+    ]);
+    expect(
+      extractTeamsFiles([{ contentType: "image/png", contentUrl: "https://x.example/img", name: "screenshot.png" }]),
+    ).toEqual([{ name: "screenshot.png", url: "https://x.example/img", kind: "image" }]);
+  });
+
+  it("skips the HTML twin of a pasted image, cards, a consent card and any other shape", () => {
+    expect(
+      extractTeamsFiles([
+        { contentType: "text/html", content: "<p>x</p>" },
+        { contentType: "application/vnd.microsoft.card.adaptive", content: {} },
+        { contentType: "application/vnd.microsoft.teams.card.file.consent", content: {} },
+        { contentType: "application/vnd.microsoft.teams.file.download.info", content: {} },
+        { contentType: "image/png" },
+      ]),
+    ).toEqual([]);
+    expect(extractTeamsFiles(undefined)).toEqual([]);
+    expect(extractTeamsFiles("not an array")).toEqual([]);
   });
 });

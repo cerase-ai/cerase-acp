@@ -11,6 +11,17 @@
 // that starts just before expiry does not travel with a token that has already
 // stopped being accepted. The app's password and every token stay out of error
 // messages and logs.
+//
+// Downloads take two shapes. A pasted image's contentUrl is a Bot Framework
+// address, so it is fetched with the app's token. A personal-chat file's
+// downloadUrl is a short-lived SharePoint address whose `tempauth` query
+// parameter IS the credential; Microsoft refuses a client-secret token for
+// files, so the request carries no Authorization header. That parameter must
+// never reach a log line or an error message, so every download error names the
+// host alone. Redirects are followed only within one origin and only a few
+// times, and a body over the cap is refused before it is read whole.
+
+import { InboundTooLarge } from "./inbound-attachments.js";
 
 export interface TeamsApp {
   app_id: string;
@@ -40,6 +51,17 @@ export const BOT_FRAMEWORK_SCOPE = "https://api.botframework.com/.default";
 
 const TOKEN_RENEW_MARGIN_MS = 5 * 60_000;
 const DEFAULT_TOKEN_LIFETIME_SEC = 3600;
+
+/** How many same-origin redirects a download follows before it is refused. */
+const MAX_DOWNLOAD_REDIRECTS = 3;
+
+/** Whether the URL's query carries a `tempauth` parameter, whatever its casing. */
+function hasTempAuth(url: URL): boolean {
+  for (const name of url.searchParams.keys()) {
+    if (name.toLowerCase() === "tempauth") return true;
+  }
+  return false;
+}
 
 /**
  * Whether `url` may be the address of the Bot Framework connector: an https URL
@@ -118,6 +140,123 @@ export class TeamsConnector {
   async remove(ref: ConversationRef, activityId: string): Promise<void> {
     const resp = await this.request("DELETE", ref, activityId);
     await resp.body?.cancel();
+  }
+
+  /**
+   * Downloads the bytes at `url`, stopping at `maxBytes`. `withToken` says the
+   * address is a Bot Framework one (a pasted image) and carries the app's
+   * bearer token; without it the address is a personal-chat file, which is
+   * fetched with no Authorization header and only when its `tempauth` query
+   * parameter is present.
+   */
+  async download(url: string, options: { maxBytes: number; withToken: boolean }): Promise<Buffer> {
+    let current = this.downloadTarget(url, options.withToken);
+    let redirects = 0;
+    let tokenAttempts = 0;
+    for (;;) {
+      const headers: Record<string, string> = {};
+      if (options.withToken) headers.authorization = `Bearer ${await this.token()}`;
+      let resp: Response;
+      try {
+        resp = await this.fetch(current.toString(), { method: "GET", headers, redirect: "manual" });
+      } catch {
+        throw new TeamsApiError(`GET ${current.hostname} failed: the request did not complete`, undefined, undefined);
+      }
+      if (options.withToken && resp.status === 401 && tokenAttempts === 0) {
+        tokenAttempts += 1;
+        await resp.body?.cancel().catch(() => {});
+        this.cachedToken = undefined;
+        continue;
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        if (location === null || location === "") {
+          throw await this.describeFailure("GET", current.hostname, resp);
+        }
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw await this.describeFailure("GET", current.hostname, resp);
+        }
+        if (next.origin !== current.origin || redirects >= MAX_DOWNLOAD_REDIRECTS) {
+          throw await this.describeFailure("GET", current.hostname, resp);
+        }
+        redirects += 1;
+        current = next;
+        await resp.body?.cancel().catch(() => {});
+        continue;
+      }
+      if (!resp.ok) throw await this.describeFailure("GET", current.hostname, resp);
+      return await this.readDownloadBody(resp, current.hostname, options.maxBytes);
+    }
+  }
+
+  /** The URL a download may use, refused before any request when it is not one. */
+  private downloadTarget(raw: string, withToken: boolean): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new TeamsApiError("refusing to download from a URL that cannot be read", undefined, undefined);
+    }
+    if (withToken) {
+      if (!isTrustedServiceUrl(raw)) {
+        throw new TeamsApiError(`refusing to download from untrusted host ${parsed.hostname}`, undefined, undefined);
+      }
+      return parsed;
+    }
+    if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+      throw new TeamsApiError(
+        `refusing to download from ${parsed.hostname}: not an https address with no credentials`,
+        undefined,
+        undefined,
+      );
+    }
+    if (!hasTempAuth(parsed)) {
+      throw new TeamsApiError(
+        `refusing to download from ${parsed.hostname}: the address carries no tempauth`,
+        undefined,
+        undefined,
+      );
+    }
+    return parsed;
+  }
+
+  /**
+   * Read the response body, refusing a declared or measured size over the cap.
+   * A declared length is checked before a byte is read; a stream that grows
+   * past the cap is cancelled the moment the running total passes it.
+   */
+  private async readDownloadBody(resp: Response, host: string, maxBytes: number): Promise<Buffer> {
+    const declared = resp.headers.get("content-length");
+    const declaredBytes = declared !== null && /^\d+$/.test(declared.trim()) ? Number(declared.trim()) : undefined;
+    if (declaredBytes !== undefined && declaredBytes > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw new InboundTooLarge(declaredBytes);
+    }
+    const reader = resp.body?.getReader();
+    if (reader === undefined) return Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new InboundTooLarge(undefined);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } catch (err) {
+      if (err instanceof InboundTooLarge) throw err;
+      await reader.cancel().catch(() => {});
+      throw new TeamsApiError(`GET ${host} failed: the download could not be read`, undefined, undefined);
+    }
+    return Buffer.concat(chunks);
   }
 
   private async fetchToken(): Promise<string> {

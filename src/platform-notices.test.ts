@@ -196,3 +196,23 @@ describe("one register across every platform notice", () => {
     }
   });
 });
+
+describe("the oversize notice when the download was stopped at the cap", () => {
+  it("names the file without a size, in the reader's language", () => {
+    const one = [{ name: "preventivo.pdf" }];
+    expect(oversizeUploadNotice(one, 25, "it")).toBe(
+      "«preventivo.pdf» supera il limite di 25 MB, quindi non l'ho ricevuto. Mandamelo più leggero, diviso in parti o esportato in PDF e lo guardo subito.",
+    );
+    expect(oversizeUploadNotice(one, 25, "en")).toBe(
+      "«preventivo.pdf» is over the 25 MB limit, so it did not reach me. Send it smaller, split into parts or exported to PDF and I will look at it right away.",
+    );
+    expect(oversizeUploadNotice(one, 25, "unknown")).toBe(oversizeUploadNotice(one, 25, "it"));
+  });
+
+  it("lists a file with no size among files that have one, without a parenthesis", () => {
+    const many = oversizeUploadNotice([{ name: "a.pdf", sizeBytes: 9 * 1024 * 1024 }, { name: "b.png" }], 8, "en");
+    expect(many).toContain("«a.pdf» (9.0 MB)");
+    expect(many).toContain("«b.png»");
+    expect(many).not.toContain("«b.png» (");
+  });
+});

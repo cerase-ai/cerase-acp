@@ -25,20 +25,32 @@
 // still lands where they are.
 //
 // The console writes a `teams` block for each assistant carried on Teams, all
-// sharing the company's bot. Attachments, files and platform notices in Teams'
-// own form are not carried: sendFile, sendNotice and closeNotice are absent, so
-// the bridge falls back as it does for any adapter without them.
+// sharing the company's bot. Files and pasted images a person sends are stored
+// in the assistant's workspace: a personal-chat file's downloadUrl carries its
+// own short-lived credential and is fetched without a token, because the only
+// token this app can obtain, with its client secret, is one Microsoft does not
+// accept for files, while a pasted image's contentUrl is
+// a Bot Framework address and is fetched with the app's token. Notices are
+// Adaptive Cards posted and updated in place. The assistant's files going OUT
+// are not carried yet: there is no sendFile, so the bridge falls back as it does
+// for any adapter without one.
 
+import { extractTeamsFiles, type TeamsInboundFile } from "./channel-attachments.js";
 import type { ChatAdapter, DeliveryResult, StatusLine } from "./chat-adapter.js";
 import type { AgentConfig } from "./config.js";
 import { type Dispatcher, pickRefusalMessage } from "./dispatcher.js";
+import { fileLimitBytes } from "./file-limit.js";
+import { buildOversizeNotice, ingestInboundAttachments, prependUploadMarker } from "./inbound-attachments.js";
 import { makeLogger } from "./logger.js";
+import { type NoticeRef, type PlatformNotice, teamsNoticeActivities } from "./platform-notice.js";
 import { messageStatusLine } from "./status-line.js";
 import { type ConversationRef, isTrustedServiceUrl, type TeamsApp, TeamsConnector } from "./teams-connector.js";
 import { TeamsConversations } from "./teams-conversations.js";
 import { startTeamsListener, TEAMS_MESSAGES_PATH, type TeamsListener } from "./teams-listener.js";
 import { BotFrameworkKeys } from "./teams-verify.js";
+import { detectLanguage } from "./turn-meta.js";
 import { TypingSessions } from "./typing-keepalive.js";
+import type { FileWriter } from "./workspace-files.js";
 
 const logger = makeLogger("cerase-acp.teams");
 
@@ -49,6 +61,8 @@ export interface TeamsAdapterOptions {
   now?: () => number;
   stateDir?: string;
   typingIntervalMs?: number;
+  /** The writer inbound files go through, into the assistant's workspace. */
+  writeFile?: FileWriter;
 }
 
 export type TeamsOutcome = "accepted" | "refused" | "ignored";
@@ -59,7 +73,7 @@ interface Route {
   app: TeamsApp;
   connector: TeamsConnector;
   conversations: TeamsConversations;
-  accept(text: string, ref: ConversationRef, userId: string): Promise<void>;
+  accept(text: string, files: TeamsInboundFile[], ref: ConversationRef, userId: string): Promise<void>;
 }
 
 // Keyed by agent id. Routes are few, and the agent objects are read on every
@@ -176,11 +190,12 @@ export function receiveTeamsActivity(appId: string, activity: unknown): TeamsOut
   });
 
   const text = typeof a.text === "string" ? a.text.trim() : "";
+  const files = extractTeamsFiles(a.attachments);
 
   if (matches.length === 1) {
-    if (text === "") return ignored(appId, "its text is empty");
+    if (text === "" && files.length === 0) return ignored(appId, "its text and attachments are empty");
     const match = matches[0]!;
-    void match.route.accept(text, ref, match.userId).catch((err: unknown) => {
+    void match.route.accept(text, files, ref, match.userId).catch((err: unknown) => {
       logger.error(
         { appId, agentId: match.route.agent.id, userId: match.userId, reason: (err as Error).message },
         "teams turn failed after the activity was accepted",
@@ -254,15 +269,42 @@ export function createTeamsAdapter(
         app,
         connector: candidate,
         conversations: store,
-        accept: async (text, ref, userId) => {
+        accept: async (text, files, ref, userId) => {
           store.remember(userId, ref);
+          // Files are stored before the typing indicator starts: the oversize
+          // notice is a message, and a message ends the indicator. A failure
+          // here is logged and the turn still runs with whatever text arrived.
+          let body = text;
+          if (files.length > 0) {
+            try {
+              const kinds = new Map(files.map((file) => [file.url, file.kind]));
+              const { stored, rejected } = await ingestInboundAttachments(`cerase-${agent.id}`, files, "teams", {
+                writer: options.writeFile,
+                fetcher: (url, _headers, maxBytes) =>
+                  candidate.download(url, {
+                    maxBytes: maxBytes ?? fileLimitBytes(),
+                    withToken: kinds.get(url) === "image",
+                  }),
+              });
+              body = prependUploadMarker(text, stored);
+              const notice = buildOversizeNotice(rejected, "teams", detectLanguage(text));
+              if (notice !== undefined) {
+                await dispatcher.sendSystemMessage(agent.id, userId, notice);
+              }
+            } catch (err) {
+              logger.warn(
+                { agentId: agent.id, userId, reason: (err as Error).message },
+                "teams inbound attachments not stored — the turn still runs",
+              );
+            }
+          }
           const stopTyping = typing.start(
             userId,
             { sendTyping: () => candidate.send(ref, { type: "typing" }) },
             { intervalMs: options.typingIntervalMs ?? 3000, maxTicks: 100 },
           );
           try {
-            await dispatcher.handleMessage(agent.id, userId, text);
+            await dispatcher.handleMessage(agent.id, userId, body);
           } catch (err) {
             logger.error(
               { agentId: agent.id, userId, reason: (err as Error).message },
@@ -316,6 +358,61 @@ export function createTeamsAdapter(
           return { ok: false, error };
         }
       };
+    },
+    // An Adaptive Card naming the platform, into the conversation the person
+    // last wrote in. The typing indicator is the turn's and is left to it.
+    async sendNotice(userId: string, notice: PlatformNotice): Promise<DeliveryResult> {
+      try {
+        const active = connector;
+        if (active === undefined) {
+          throw new Error(`teams adapter for agent "${agent.id}" is not started, refusing to send a notice`);
+        }
+        const ref = conversations?.known(userId);
+        if (ref === undefined) {
+          throw new Error(`no Teams conversation with ${userId} is known: they have to write to the assistant first`);
+        }
+        let activityId: string | undefined;
+        for (const activity of teamsNoticeActivities(notice)) {
+          activityId = await active.send(ref, activity);
+        }
+        if (activityId === undefined) {
+          throw new Error("Teams named no activity for the notice");
+        }
+        return {
+          ok: true,
+          ref: {
+            channel: "teams",
+            serviceUrl: ref.serviceUrl,
+            conversationId: ref.conversationId,
+            activityId,
+          },
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+      }
+    },
+    // The last card is replaced where it is, its button reading how the notice
+    // ended and still opening the page that shows what was decided.
+    async closeNotice(ref: NoticeRef, notice: PlatformNotice, closed: string): Promise<DeliveryResult> {
+      try {
+        if (ref.channel !== "teams") throw new Error(`a ${ref.channel} notice cannot be closed on Teams`);
+        if (!isTrustedServiceUrl(ref.serviceUrl)) {
+          throw new Error(`refusing to close a notice at untrusted service URL ${ref.serviceUrl}`);
+        }
+        const active = connector;
+        if (active === undefined) {
+          throw new Error(`teams adapter for agent "${agent.id}" is not started, refusing to edit`);
+        }
+        const activities = teamsNoticeActivities(notice, closed);
+        const last = activities[activities.length - 1]!;
+        await active.update({ serviceUrl: ref.serviceUrl, conversationId: ref.conversationId }, ref.activityId, {
+          ...last,
+          id: ref.activityId,
+        });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+      }
     },
     statusLine(userId: string): StatusLine | undefined {
       const active = connector;

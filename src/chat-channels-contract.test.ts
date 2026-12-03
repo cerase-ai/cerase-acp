@@ -1,7 +1,6 @@
 // Every chat channel the console offers an organisation has an adapter here
-// that sends a message and starts. Each channel's row in specs/turns.tsv names
-// the adapter the bridge must build for it. Teams draws no platform notice of
-// its own yet, so its notices arrive spelled out as a plain message.
+// that sends a message, draws a notice, closes it and starts. Each channel's
+// row in specs/turns.tsv names the adapter the bridge must build for it.
 //
 // The list is cerase-core's, the file its console suite holds the console's
 // choices to, vendored here and pinned in scripts/TOOLING.sha256. A channel
@@ -24,9 +23,6 @@ const FIXTURE = "control-plane/tests/fixtures/chat-channels.json";
 const contract = JSON.parse(readFileSync(join(repoRoot, FIXTURE), "utf8")) as { channels: string[] };
 
 const CHANNEL_ROW_IDS = ["ACP-TURN-035", "ACP-TURN-036", "ACP-TURN-037", "ACP-TURN-038", "ACP-TEAMS-026"] as const;
-
-/** The channels whose notices arrive as plain text because they draw no form of their own. */
-const PLAIN_TEXT_NOTICES = new Set(["teams"]);
 
 /** The credentials each channel's configuration requires, with values that are not real. */
 const CREDENTIALS: Record<string, Partial<AgentConfig>> = {
@@ -88,36 +84,21 @@ describe("the channels an organisation may choose", () => {
       expect(adapter.makeSendTarget).toBeTypeOf("function");
       expect(adapter.start).toBeTypeOf("function");
 
-      let observed: string;
-      if (PLAIN_TEXT_NOTICES.has(channel)) {
-        expect(adapter.sendNotice).toBeUndefined();
-        expect(adapter.closeNotice).toBeUndefined();
-        const missing = [
-          adapter.agentId === agentId ? "" : `the agent id ${agentId}`,
-          typeof adapter.makeSendTarget === "function" ? "" : "makeSendTarget",
-          typeof adapter.start === "function" ? "" : "start",
-        ].filter((part) => part !== "");
-        observed =
-          missing.length === 0
-            ? `the bridge builds an adapter for ${adapter.agentId} that sends a message and starts, and has no notice of its own, so its notices arrive spelled out as a message`
-            : `the bridge builds an adapter for ${adapter.agentId} that is missing ${missing.join(", ")}`;
-      } else {
-        expect(adapter.sendNotice).toBeTypeOf("function");
-        // A decided approval's message says how it ended, on every other channel core offers.
-        expect(adapter.closeNotice).toBeTypeOf("function");
+      expect(adapter.sendNotice).toBeTypeOf("function");
+      // A decided approval's message says how it ended, on every channel core offers.
+      expect(adapter.closeNotice).toBeTypeOf("function");
 
-        const missing = [
-          adapter.agentId === agentId ? "" : `the agent id ${agentId}`,
-          typeof adapter.makeSendTarget === "function" ? "" : "makeSendTarget",
-          typeof adapter.sendNotice === "function" ? "" : "sendNotice",
-          typeof adapter.closeNotice === "function" ? "" : "closeNotice",
-          typeof adapter.start === "function" ? "" : "start",
-        ].filter((part) => part !== "");
-        observed =
-          missing.length === 0
-            ? `the bridge builds an adapter for ${adapter.agentId} that sends a message, draws a notice, closes it and starts`
-            : `the bridge builds an adapter for ${adapter.agentId} that is missing ${missing.join(", ")}`;
-      }
+      const missing = [
+        adapter.agentId === agentId ? "" : `the agent id ${agentId}`,
+        typeof adapter.makeSendTarget === "function" ? "" : "makeSendTarget",
+        typeof adapter.sendNotice === "function" ? "" : "sendNotice",
+        typeof adapter.closeNotice === "function" ? "" : "closeNotice",
+        typeof adapter.start === "function" ? "" : "start",
+      ].filter((part) => part !== "");
+      const observed =
+        missing.length === 0
+          ? `the bridge builds an adapter for ${adapter.agentId} that sends a message, draws a notice, closes it and starts`
+          : `the bridge builds an adapter for ${adapter.agentId} that is missing ${missing.join(", ")}`;
       expect(observed).toBe(row.expect);
     },
   );

@@ -180,11 +180,12 @@ export interface ChatAdapter {
 
   /**
    * Send a notice from the platform, in this channel's own box: a Discord
-   * embed, Slack blocks, a Google Chat card, a Telegram quoted block. It names
-   * the platform as its sender and carries its link in a button, so the person
-   * cannot read it as something the assistant wrote. Optional: an adapter
-   * without it is handed the notice spelled out (`noticeText`) as a plain
-   * message, which is what the console's own transport receives.
+   * embed, Slack blocks, a Google Chat card, a Teams Adaptive Card, a Telegram
+   * quoted block. It names the platform as its sender and carries its link in a
+   * button, so the person cannot read it as something the assistant wrote.
+   * Optional: an adapter without it is handed the notice spelled out
+   * (`noticeText`) as a plain message, which is what the console's own
+   * transport receives.
    *
    * It leaves the typing indicator alone. A notice arrives while a turn may
    * still be running, an approval most of all, and the indicator coming back

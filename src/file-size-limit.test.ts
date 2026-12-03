@@ -77,7 +77,7 @@ describe("an attachment over the limit is refused before it is downloaded", () =
     );
 
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher).toHaveBeenCalledWith("https://files.slack.com/small", undefined);
+    expect(fetcher).toHaveBeenCalledWith("https://files.slack.com/small", undefined, fileLimitBytes());
     expect(result.rejected).toEqual([{ name: "Template che mi piace.pptx", sizeBytes: 70 * MB, reason: "oversize" }]);
     expect(result.stored).toEqual(["uploads/5-1/note.txt"]);
   });

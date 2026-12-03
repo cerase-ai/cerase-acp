@@ -1,0 +1,37 @@
+{
+  "text": "Cosa vedi in questa schermata?",
+  "textFormat": "plain",
+  "type": "message",
+  "timestamp": "2026-11-30T09:19:02.1234567Z",
+  "localTimestamp": "2026-11-30T10:19:02.1234567+01:00",
+  "id": "1764494342123",
+  "channelId": "msteams",
+  "serviceUrl": "https://smba.trafficmanager.net/emea/",
+  "from": {
+    "id": "29:1Fictional-User-Id-Mario-Rossi",
+    "name": "Mario Rossi",
+    "aadObjectId": "6b0c3f2e-1d4a-4c8e-9f51-0a2b3c4d5e6f"
+  },
+  "conversation": {
+    "conversationType": "personal",
+    "tenantId": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+    "id": "a:1Fictional-Personal-Conversation-Id"
+  },
+  "recipient": { "id": "28:11111111-2222-4333-8444-555555555555", "name": "Luigi" },
+  "entities": [
+    { "locale": "it-IT", "country": "IT", "platform": "Web", "timezone": "Europe/Rome", "type": "clientInfo" }
+  ],
+  "channelData": { "tenant": { "id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0" } },
+  "locale": "it-IT",
+  "localTimezone": "Europe/Rome",
+  "attachments": [
+    {
+      "contentType": "image/png",
+      "contentUrl": "https://smba.trafficmanager.net/emea/v3/attachments/0-weu-d1-fictional0image0id/views/original"
+    },
+    {
+      "contentType": "text/html",
+      "content": "<p>Cosa vedi in questa schermata?</p><p><img src=\"https://eu-api.asm.skype.com/v1/objects/0-weu-d1-fictional0image0id/views/imgo\" alt=\"image\" width=\"640\" height=\"360\"></p>"
+    }
+  ]
+}

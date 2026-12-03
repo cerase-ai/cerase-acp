@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { fileLimitBytes } from "./file-limit.js";
 import {
   buildOversizeNotice,
   effectiveMaxMb,
@@ -108,7 +109,7 @@ describe("ingestInboundAttachments", () => {
       now: () => 1,
       headers: { Authorization: "Bearer xoxb-1" },
     });
-    expect(fetcher).toHaveBeenCalledWith("https://slack/x", { Authorization: "Bearer xoxb-1" });
+    expect(fetcher).toHaveBeenCalledWith("https://slack/x", { Authorization: "Bearer xoxb-1" }, fileLimitBytes());
   });
 });
 
