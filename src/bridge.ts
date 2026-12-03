@@ -504,6 +504,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
                   name: file.name,
                   bytes: file.bytes,
                   ...(fileCaption !== undefined ? { caption: fileCaption } : {}),
+                  lang,
                 });
                 if (!fileResult.ok) {
                   // The caption is the only copy of the words, so a refused

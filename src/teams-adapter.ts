@@ -31,21 +31,39 @@
 // token this app can obtain, with its client secret, is one Microsoft does not
 // accept for files, while a pasted image's contentUrl is
 // a Bot Framework address and is fetched with the app's token. Notices are
-// Adaptive Cards posted and updated in place. The assistant's files going OUT
-// are not carried yet: there is no sendFile, so the bridge falls back as it does
-// for any adapter without one.
+// Adaptive Cards posted and updated in place. The assistant's files go out
+// through a file consent card in the personal chat, held in memory until the
+// person answers, and uploaded to the address the accept carries, on its
+// `tempauth` and without the app's token, for the same reason files are
+// downloaded without it.
 
 import { extractTeamsFiles, type TeamsInboundFile } from "./channel-attachments.js";
-import type { ChatAdapter, DeliveryResult, StatusLine } from "./chat-adapter.js";
+import type { ChatAdapter, DeliveryResult, OutgoingFile, StatusLine } from "./chat-adapter.js";
 import type { AgentConfig } from "./config.js";
 import { type Dispatcher, pickRefusalMessage } from "./dispatcher.js";
 import { fileLimitBytes } from "./file-limit.js";
 import { buildOversizeNotice, ingestInboundAttachments, prependUploadMarker } from "./inbound-attachments.js";
 import { makeLogger } from "./logger.js";
 import { type NoticeRef, type PlatformNotice, teamsNoticeActivities } from "./platform-notice.js";
+import {
+  attachmentDeclinedNotice,
+  attachmentFailedNotice,
+  attachmentUnreadableNotice,
+  fileConsentDescription,
+  unnamedFile,
+} from "./platform-notices.js";
 import { messageStatusLine } from "./status-line.js";
-import { type ConversationRef, isTrustedServiceUrl, type TeamsApp, TeamsConnector } from "./teams-connector.js";
+import {
+  type ConversationRef,
+  isTrustedServiceUrl,
+  nodeRawPut,
+  type RawPut,
+  type TeamsApp,
+  TeamsConnector,
+  uploadToConsentUrl,
+} from "./teams-connector.js";
 import { TeamsConversations } from "./teams-conversations.js";
+import { TeamsFileOffers } from "./teams-file-offers.js";
 import { startTeamsListener, TEAMS_MESSAGES_PATH, type TeamsListener } from "./teams-listener.js";
 import { BotFrameworkKeys } from "./teams-verify.js";
 import { detectLanguage } from "./turn-meta.js";
@@ -63,6 +81,8 @@ export interface TeamsAdapterOptions {
   typingIntervalMs?: number;
   /** The writer inbound files go through, into the assistant's workspace. */
   writeFile?: FileWriter;
+  /** The raw PUT an accepted file consent card's bytes go through. */
+  put?: RawPut;
 }
 
 export type TeamsOutcome = "accepted" | "refused" | "ignored";
@@ -74,11 +94,16 @@ interface Route {
   connector: TeamsConnector;
   conversations: TeamsConversations;
   accept(text: string, files: TeamsInboundFile[], ref: ConversationRef, userId: string): Promise<void>;
+  consent(value: Record<string, unknown>, ref: ConversationRef, userId: string): Promise<void>;
 }
 
 // Keyed by agent id. Routes are few, and the agent objects are read on every
 // event rather than copied, so an allowlist changed by a reload applies at once.
 const ROUTES = new Map<string, Route>();
+
+// Every assistant on the box shares this bridge process's memory, so the files
+// offered through a consent card live here once rather than per adapter.
+const fileOffers = new TeamsFileOffers();
 
 // One listener for every app on the box, opened by the first started assistant
 // and closed with the last: the Bot Framework posts to one URL whichever bot
@@ -144,10 +169,16 @@ function ignored(appId: string, reason: string): TeamsOutcome {
  */
 export function receiveTeamsActivity(appId: string, activity: unknown): TeamsOutcome {
   const a = record(activity);
-  if (a === undefined || a.type !== "message") {
+  if (a === undefined) {
+    logger.debug({ appId }, "teams activity ignored: it is not an activity");
+    return "ignored";
+  }
+  const isMessage = a.type === "message";
+  const isFileConsent = a.type === "invoke" && a.name === "fileConsent/invoke";
+  if (!isMessage && !isFileConsent) {
     // Teams also sends typing, reaction and membership activities, several per
     // conversation, so these are logged below the level the others use.
-    logger.debug({ appId }, "teams activity ignored: it is not a message activity");
+    logger.debug({ appId }, "teams activity ignored: it is not a message or a file consent invoke");
     return "ignored";
   }
 
@@ -189,12 +220,21 @@ export function receiveTeamsActivity(appId: string, activity: unknown): TeamsOut
     return entry === undefined ? [] : [{ route, userId: entry }];
   });
 
-  const text = typeof a.text === "string" ? a.text.trim() : "";
-  const files = extractTeamsFiles(a.attachments);
-
   if (matches.length === 1) {
-    if (text === "" && files.length === 0) return ignored(appId, "its text and attachments are empty");
     const match = matches[0]!;
+    if (isFileConsent) {
+      const value = record(a.value) ?? {};
+      void match.route.consent(value, ref, match.userId).catch((err: unknown) => {
+        logger.error(
+          { appId, agentId: match.route.agent.id, userId: match.userId, reason: (err as Error).message },
+          "teams file consent failed after the activity was accepted",
+        );
+      });
+      return "accepted";
+    }
+    const text = typeof a.text === "string" ? a.text.trim() : "";
+    const files = extractTeamsFiles(a.attachments);
+    if (text === "" && files.length === 0) return ignored(appId, "its text and attachments are empty");
     void match.route.accept(text, files, ref, match.userId).catch((err: unknown) => {
       logger.error(
         { appId, agentId: match.route.agent.id, userId: match.userId, reason: (err as Error).message },
@@ -204,10 +244,19 @@ export function receiveTeamsActivity(appId: string, activity: unknown): TeamsOut
     return "accepted";
   }
 
+  if (isFileConsent) {
+    logger.warn(
+      { appId, matches: matches.length },
+      `teams file consent invoke ignored: ${matches.length === 0 ? "the sender belongs to no assistant of this app" : "the sender belongs to more than one assistant of this app"}`,
+    );
+    return "ignored";
+  }
+
   logger.warn(
     { appId, matches: matches.length },
     `teams activity refused: ${matches.length === 0 ? "the sender belongs to no assistant of this app" : "the sender belongs to more than one assistant of this app"}`,
   );
+  const text = typeof a.text === "string" ? a.text.trim() : "";
   const first = candidates[0]!;
   void first.connector.send(ref, { type: "message", text: pickRefusalMessage(text) }).catch((err: unknown) => {
     logger.error({ appId, reason: (err as Error).message }, "teams refusal not posted");
@@ -224,6 +273,8 @@ export function createTeamsAdapter(
   // The typing keepalives running now, keyed by the person's Entra object id.
   // The accepted turn starts one; its send target ends it before the reply.
   const typing = new TypingSessions();
+  const clock = options.now ?? Date.now;
+  const put = options.put ?? nodeRawPut;
   let connector: TeamsConnector | undefined;
   let conversations: TeamsConversations | undefined;
 
@@ -314,6 +365,79 @@ export function createTeamsAdapter(
             await stopTyping();
           }
         },
+        consent: async (value, ref, userId) => {
+          const action = typeof value.action === "string" ? value.action : "";
+          const context = record(value.context);
+          const offerId = typeof context?.offer === "string" ? context.offer : "";
+          if (action === "decline") {
+            const offer = fileOffers.take(offerId, agent.id, userId, clock());
+            if (offer === undefined) {
+              logger.info({ agentId: agent.id, userId }, "teams file consent declined an offer that is no longer held");
+              return;
+            }
+            await dispatcher.sendSystemMessage(agent.id, userId, attachmentDeclinedNotice(offer.name, offer.lang));
+            return;
+          }
+          if (action !== "accept") {
+            logger.info({ agentId: agent.id, userId }, "teams file consent invoke carried no action to take");
+            return;
+          }
+
+          const uploadInfo = record(value.uploadInfo);
+          const offer = fileOffers.take(offerId, agent.id, userId, clock());
+          if (offer === undefined) {
+            const heldName =
+              typeof uploadInfo?.name === "string" && uploadInfo.name !== "" ? uploadInfo.name : undefined;
+            await dispatcher.sendSystemMessage(
+              agent.id,
+              userId,
+              attachmentUnreadableNotice(heldName ?? unnamedFile("unknown"), "unknown"),
+            );
+            return;
+          }
+
+          const uploadUrl = typeof uploadInfo?.uploadUrl === "string" ? uploadInfo.uploadUrl : "";
+          const contentUrl = typeof uploadInfo?.contentUrl === "string" ? uploadInfo.contentUrl : "";
+          const uniqueId = typeof uploadInfo?.uniqueId === "string" ? uploadInfo.uniqueId : "";
+          const uploadName = typeof uploadInfo?.name === "string" ? uploadInfo.name : "";
+          const fileType = typeof uploadInfo?.fileType === "string" ? uploadInfo.fileType : "";
+          if (uploadUrl === "" || contentUrl === "" || uniqueId === "" || uploadName === "") {
+            logger.warn(
+              { agentId: agent.id, userId, reason: "the accepted card carried no usable upload info" },
+              "teams file upload not attempted",
+            );
+            await dispatcher.sendSystemMessage(agent.id, userId, attachmentFailedNotice(offer.name, offer.lang));
+            return;
+          }
+
+          try {
+            await uploadToConsentUrl(uploadUrl, offer.bytes, put);
+          } catch (err) {
+            logger.warn({ agentId: agent.id, userId, reason: (err as Error).message }, "teams file upload failed");
+            await dispatcher.sendSystemMessage(agent.id, userId, attachmentFailedNotice(offer.name, offer.lang));
+            return;
+          }
+
+          try {
+            await candidate.send(ref, {
+              type: "message",
+              attachments: [
+                {
+                  contentType: "application/vnd.microsoft.teams.card.file.info",
+                  contentUrl,
+                  name: uploadName,
+                  content: { uniqueId, fileType },
+                },
+              ],
+            });
+          } catch (err) {
+            logger.warn(
+              { agentId: agent.id, userId, reason: (err as Error).message },
+              "teams file info card not posted",
+            );
+            await dispatcher.sendSystemMessage(agent.id, userId, attachmentFailedNotice(offer.name, offer.lang));
+          }
+        },
       });
       try {
         await ensureListener(options);
@@ -358,6 +482,61 @@ export function createTeamsAdapter(
           return { ok: false, error };
         }
       };
+    },
+    async sendFile(userId: string, file: OutgoingFile): Promise<DeliveryResult> {
+      const active = connector;
+      if (active === undefined) {
+        return {
+          ok: false,
+          error: new Error(`teams adapter for agent "${agent.id}" is not started, refusing to send a file`),
+        };
+      }
+      const ref = conversations?.known(userId);
+      if (ref === undefined) {
+        return {
+          ok: false,
+          error: new Error(`no Teams conversation with ${userId} is known: they have to write to the assistant first`),
+        };
+      }
+      if (file.bytes.length === 0) {
+        return { ok: false, error: new Error(`refusing to send an empty file (${file.name})`) };
+      }
+      if (file.bytes.length > fileLimitBytes()) {
+        return {
+          ok: false,
+          linkInstead: true,
+          error: new Error("the file is over the console's file-size limit"),
+        };
+      }
+      const lang = file.lang ?? "unknown";
+      let offerId: string | undefined;
+      try {
+        // The typing indicator comes down before the card, as it does before a
+        // reply, so a refresh in flight cannot raise it again after the card.
+        await typing.end(userId);
+        offerId = fileOffers.offer({ agentId: agent.id, userId, name: file.name, bytes: file.bytes, lang }, clock());
+        await active.send(ref, {
+          type: "message",
+          attachments: [
+            {
+              contentType: "application/vnd.microsoft.teams.card.file.consent",
+              name: file.name,
+              content: {
+                description: fileConsentDescription(lang),
+                sizeInBytes: file.bytes.length,
+                acceptContext: { offer: offerId },
+                declineContext: { offer: offerId },
+              },
+            },
+          ],
+        });
+        return { ok: true };
+      } catch (err) {
+        if (offerId !== undefined) fileOffers.drop(offerId);
+        const error = err instanceof Error ? err : new Error(String(err));
+        logger.error({ agentId: agent.id, userId, reason: error.message }, "teams file offer not posted");
+        return { ok: false, error };
+      }
     },
     // An Adaptive Card naming the platform, into the conversation the person
     // last wrote in. The typing indicator is the turn's and is left to it.

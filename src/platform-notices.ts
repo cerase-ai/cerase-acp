@@ -52,6 +52,35 @@ export function attachmentUnreadableNotice(fileName: string, lang: SupportedLang
   );
 }
 
+/** The person declined the file consent card; the file itself is still ready. */
+export function attachmentDeclinedNotice(fileName: string, lang: SupportedLang): string {
+  return pick(
+    {
+      it: `Non ti ho mandato ${fileName} perché l'hai rifiutato. Il file è pronto: se lo vuoi, chiedimelo e te lo ripropongo.`,
+      en: `I did not send you ${fileName} because you declined it. The file is ready: ask me and I will offer it again.`,
+      es: `No te he enviado ${fileName} porque lo has rechazado. El archivo está listo: pídemelo y te lo vuelvo a ofrecer.`,
+      fr: `Je ne t'ai pas envoyé ${fileName} parce que tu l'as refusé. Le fichier est prêt : demande-le-moi et je te le propose à nouveau.`,
+    },
+    lang,
+  );
+}
+
+/**
+ * What the file consent card says accepting it will do: Teams saves the file
+ * in the person's own OneDrive before the assistant can reach them with it.
+ */
+export function fileConsentDescription(lang: SupportedLang): string {
+  return pick(
+    {
+      it: "Per mandarti il file, Teams ti chiede il permesso di salvarlo nel tuo OneDrive.",
+      en: "To send you the file, Teams asks your permission to save it in your OneDrive.",
+      es: "Para enviarte el archivo, Teams te pide permiso para guardarlo en tu OneDrive.",
+      fr: "Pour t'envoyer le fichier, Teams te demande la permission de l'enregistrer dans ton OneDrive.",
+    },
+    lang,
+  );
+}
+
 /** What a notice calls a file the assistant named without a name. */
 export function unnamedFile(lang: SupportedLang): string {
   return pick({ it: "il file", en: "the file", es: "el archivo", fr: "le fichier" }, lang);

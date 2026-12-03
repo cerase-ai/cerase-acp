@@ -69,7 +69,7 @@ credentials. Every chat channel accepts direct messages only.
 | `telegram` | `telegraf`, long polling; private chats only | the typing action (refreshed every 4 s), and the status line | documents, photos, voice, audio and video, up to 20 MB | no: the person is told the channel cannot carry the file |
 | `slack` | `@slack/bolt` in Socket Mode; `im` messages only | the status line | file shares, up to 1 GB | no, as above |
 | `workspace_chat` | Google Chat app per agent; webhook in, Chat REST API out | a 💬 message, rewritten to … once the answer is posted, which also carries the status line | yes | no, as above |
-| `teams` | the company's Azure bot on the Bot Framework; webhook in at `/teams/messages`, Bot Framework connector out | the typing indicator (refreshed every 3 s), and the status line | files and pasted images | no, as above |
+| `teams` | the company's Azure bot on the Bot Framework; webhook in at `/teams/messages`, Bot Framework connector out | the typing indicator (refreshed every 3 s), and the status line | files and pasted images | yes, in a personal chat, once the person accepts Teams' consent card |
 | `web` | none: replies are discarded, and the console reads the conversation from opencode | the console shows the steps from the transcript | — | — |
 
 Every per-channel ceiling above is further capped by the console's file-size
@@ -440,8 +440,22 @@ names it with `channel: teams` and its app in a `teams` block, below. Once built
   file the person attaches is stored under its name and transcribed like a voice
   message on the other channels.
 - A platform notice is an Adaptive Card (`teamsNoticeActivities`), and closing it
-  replaces the card in place with its button reading how the notice ended. A file
-  the assistant attaches is reported as not delivered.
+  replaces the card in place with its button reading how the notice ended.
+- A file the assistant attaches is offered on a file consent card
+  (`application/vnd.microsoft.teams.card.file.consent`) described in the
+  conversation's language, and held in memory for 24 hours; the files held across
+  every Teams assistant on the machine never exceed four times the file-size limit,
+  the oldest dropped first. The person's accept arrives as a `fileConsent/invoke`
+  activity whose `uploadUrl` points into their OneDrive. The bytes are PUT there
+  through `node:https` with the address exactly as received, because `fetch` would
+  re-encode the quotes Teams signed, in 10 MiB fragments and with no token, since
+  the address carries `tempauth`; an address without `tempauth` or outside
+  SharePoint is refused. A file info card
+  (`application/vnd.microsoft.teams.card.file.info`) then opens the file. A decline
+  gets «Non ti ho mandato <file> perché l'hai rifiutato…», and an accept after 24
+  hours or a failed upload gets the notice the other channels give for a file that
+  did not arrive. Group chats and channels are not carried: a bot sends a file there
+  through Graph. <https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4>
 
 The Bot Framework POSTs every activity of every Teams assistant on the machine to
 one address, `https://<appliance domain>/teams/messages`, which the Azure bot names as

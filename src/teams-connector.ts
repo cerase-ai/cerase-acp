@@ -21,6 +21,7 @@
 // host alone. Redirects are followed only within one origin and only a few
 // times, and a body over the cap is refused before it is read whole.
 
+import { request } from "node:https";
 import { InboundTooLarge } from "./inbound-attachments.js";
 
 export interface TeamsApp {
@@ -84,6 +85,106 @@ export function isTrustedServiceUrl(url: string): boolean {
     hostname.endsWith(".teams.microsoft.com") ||
     hostname.endsWith(".teams.microsoft.us")
   );
+}
+
+/**
+ * A raw PUT to an address Teams returned: the caller writes the headers and the
+ * body, and gets the status back. The address may carry a `tempauth` credential
+ * in its query, so neither this type nor its implementation logs it.
+ */
+export type RawPut = (url: string, headers: Record<string, string>, body: Buffer) => Promise<number>;
+
+/**
+ * The host, port and path a raw request must use. The path is sliced from the
+ * string as written rather than taken from the parsed URL, because a URL parser
+ * would re-encode characters Teams signed, such as the quotes around a guid.
+ */
+export function rawRequestTarget(url: string): { hostname: string; port: string | undefined; path: string } {
+  const parsed = new URL(url);
+  const pathStart = url.indexOf("/", url.indexOf("://") + 3);
+  return {
+    hostname: parsed.hostname,
+    port: parsed.port === "" ? undefined : parsed.port,
+    path: pathStart === -1 ? "/" : url.slice(pathStart),
+  };
+}
+
+/** How long a raw upload request may stay silent before it is abandoned. */
+const RAW_PUT_TIMEOUT_MS = 60_000;
+
+/** The bytes of one fragment of an upload session. */
+const UPLOAD_FRAGMENT_BYTES = 10_485_760;
+
+/** The process's raw PUT, over `node:https`, writing the target exactly as given. */
+export const nodeRawPut: RawPut = (url, headers, body) => {
+  const { hostname, port, path } = rawRequestTarget(url);
+  return new Promise<number>((resolve, reject) => {
+    const req = request({ method: "PUT", hostname, port, path, headers }, (res) => {
+      res.on("end", () => resolve(res.statusCode ?? 0));
+      res.on("error", reject);
+      res.resume();
+    });
+    req.setTimeout(RAW_PUT_TIMEOUT_MS, () => {
+      req.destroy(new Error(`PUT ${hostname} failed: the request timed out`));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+};
+
+/**
+ * Uploads `bytes` to the upload address of an accepted file consent card, in
+ * ordered fragments, and refuses an address that could carry the bytes
+ * somewhere they do not belong. The address's `tempauth` is the credential, so
+ * no Authorization header is sent and no error names the address.
+ */
+export async function uploadToConsentUrl(uploadUrl: string, bytes: Buffer, put: RawPut): Promise<void> {
+  if (bytes.length === 0) {
+    throw new TeamsApiError("refusing to upload an empty file", undefined, undefined);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(uploadUrl);
+  } catch {
+    throw new TeamsApiError("refusing to upload to a URL that cannot be read", undefined, undefined);
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+    throw new TeamsApiError(
+      `refusing to upload to ${hostname}: not an https address with no credentials`,
+      undefined,
+      undefined,
+    );
+  }
+  if (!hasTempAuth(parsed)) {
+    throw new TeamsApiError(`refusing to upload to ${hostname}: the address carries no tempauth`, undefined, undefined);
+  }
+  if (!hostname.endsWith(".sharepoint.com") && !hostname.endsWith(".sharepoint.us")) {
+    throw new TeamsApiError(`refusing to upload to ${hostname}: not a SharePoint host`, undefined, undefined);
+  }
+
+  const total = bytes.length;
+  for (let first = 0; first < total; first += UPLOAD_FRAGMENT_BYTES) {
+    const end = Math.min(first + UPLOAD_FRAGMENT_BYTES, total);
+    const fragment = bytes.subarray(first, end);
+    const headers: Record<string, string> = {
+      "content-type": "application/octet-stream",
+      "content-length": String(fragment.length),
+      "content-range": `bytes ${first}-${end - 1}/${total}`,
+    };
+    let status: number;
+    try {
+      status = await put(uploadUrl, headers, fragment);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new TeamsApiError(`PUT ${hostname} failed: ${reason}`, undefined, undefined);
+    }
+    const last = end === total;
+    const accepted = last ? status === 200 || status === 201 : status === 202;
+    if (!accepted) {
+      throw new TeamsApiError(`PUT ${hostname} failed: HTTP ${status}`, status, undefined);
+    }
+  }
 }
 
 export interface TeamsConnectorOptions {

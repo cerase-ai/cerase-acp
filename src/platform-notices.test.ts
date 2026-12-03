@@ -7,19 +7,21 @@ import {
   pickSlowMessage,
 } from "./dispatcher.js";
 import {
+  attachmentDeclinedNotice,
   attachmentFailedNotice,
   attachmentUnreadableNotice,
   compactionNotice,
   deliveryFailureNotice,
   directMessagesOnlyNotice,
   displayFileName,
+  fileConsentDescription,
   fileLinkNotice,
   keptMessagesExpiredNotice,
   oversizeUploadNotice,
 } from "./platform-notices.js";
 import { TurnMetaTracker } from "./turn-meta.js";
 
-const ALL = [attachmentFailedNotice, attachmentUnreadableNotice];
+const ALL = [attachmentFailedNotice, attachmentUnreadableNotice, attachmentDeclinedNotice];
 
 describe("platform notices", () => {
   it("speaks the reader's language, not always Italian", () => {
@@ -53,6 +55,23 @@ describe("platform notices", () => {
     expect(displayFileName("report.md")).toBe("report.md");
     expect(displayFileName("")).toBe("");
     expect(attachmentUnreadableNotice(displayFileName("a/b/c.md"), "it")).not.toContain("a/b");
+  });
+
+  it("describes the consent card and the declined file in the reader's language", () => {
+    expect(fileConsentDescription("it")).toBe(
+      "Per mandarti il file, Teams ti chiede il permesso di salvarlo nel tuo OneDrive.",
+    );
+    expect(fileConsentDescription("unknown")).toBe(fileConsentDescription("it"));
+    expect(attachmentDeclinedNotice("relazione.pdf", "it")).toBe(
+      "Non ti ho mandato relazione.pdf perché l'hai rifiutato. Il file è pronto: se lo vuoi, chiedimelo e te lo ripropongo.",
+    );
+    expect(attachmentDeclinedNotice("relazione.pdf", "unknown")).toBe(attachmentDeclinedNotice("relazione.pdf", "it"));
+    for (const lang of ["it", "en", "es", "fr", "unknown"] as const) {
+      expect(attachmentDeclinedNotice("relazione.pdf", lang)).toContain("relazione.pdf");
+      expect(attachmentDeclinedNotice("relazione.pdf", lang)).not.toMatch(/\p{Extended_Pictographic}/u);
+      expect(fileConsentDescription(lang)).not.toBe("");
+      expect(fileConsentDescription(lang)).not.toMatch(/\p{Extended_Pictographic}/u);
+    }
   });
 });
 
@@ -178,6 +197,8 @@ describe("one register across every platform notice", () => {
       ...(["it", "en", "es", "fr", "unknown"] as const).flatMap((l) => [
         attachmentFailedNotice("f", l),
         attachmentUnreadableNotice("f", l),
+        attachmentDeclinedNotice("f", l),
+        fileConsentDescription(l),
         fileLinkNotice("f", "https://box.example.test/f/0", "2026-11-05T09:00:00+01:00", l),
         deliveryFailureNotice(l),
         directMessagesOnlyNotice(l),

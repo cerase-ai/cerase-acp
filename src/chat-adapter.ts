@@ -15,6 +15,7 @@ import type { Dispatcher } from "./dispatcher.js";
 import type { NoticeRef, PlatformNotice } from "./platform-notice.js";
 import type { ReachabilitySnapshot } from "./reachability.js";
 import type { TeamsApp } from "./teams-connector.js";
+import type { SupportedLang } from "./turn-meta.js";
 
 /**
  * The outcome of a single delivery attempt to a chat channel. The adapter
@@ -172,9 +173,9 @@ export interface ChatAdapter {
    * Upload a workspace file as a chat attachment to `userId`. Discord uses
    * `channel.send({ files })`; the web adapter reports delivery and sends
    * nothing, because the console links the file from the transcript.
-   * Optional: on an adapter without it (Telegram, Slack, Workspace Chat) the
-   * bridge tells the person the file did not arrive and records the failure
-   * against the turn.
+   * Optional: an adapter without it gets the file to the person as a link the
+   * control-plane serves, which is what `linkInsteadOfUpload` in `bridge.ts`
+   * does, rather than as an upload.
    */
   sendFile?(userId: string, file: OutgoingFile): Promise<DeliveryResult>;
 
@@ -253,6 +254,8 @@ export interface OutgoingFile {
   name: string;
   bytes: Buffer;
   caption?: string;
+  /** The language the bridge writes this conversation's notices in. */
+  lang?: SupportedLang;
 }
 
 /**

@@ -4,11 +4,13 @@
 // fetch so no request leaves the machine, and they pin the token's address and
 // scope, the refusal messages, and the single retry after a 401.
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_FRAMEWORK_SCOPE,
   ENTRA_LOGIN_ROOT,
   isTrustedServiceUrl,
+  rawRequestTarget,
   TeamsApiError,
   TeamsConnector,
 } from "./teams-connector.js";
@@ -433,5 +435,23 @@ describe("Teams connector: downloading a file without a token", () => {
     expect(message).toContain("files.example.test");
     expect(message).not.toContain("secret-value");
     expect(message).not.toContain("/download");
+  });
+});
+
+describe("Teams connector: the raw upload target", () => {
+  it("slices the path and query from the uploadUrl exactly as written, quotes included", () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL("./__tests__/teams-activities/personal-file-consent-accept.json", import.meta.url), "utf8"),
+    ) as { value: { uploadInfo: { uploadUrl: string } } };
+    const uploadUrl = fixture.value.uploadInfo.uploadUrl;
+    const target = rawRequestTarget(uploadUrl);
+    const expectedPath = uploadUrl.slice(uploadUrl.indexOf("/", uploadUrl.indexOf("://") + 3));
+
+    expect(target.hostname).toBe("azienda-my.sharepoint.com");
+    expect(target.port).toBeUndefined();
+    expect(target.path).toBe(expectedPath);
+    // The single quotes around the guid are part of the address, and a URL
+    // parser would turn them into %27 before the request leaves.
+    expect(target.path).toContain("guid='5d1c0b2a-3e4f-4a5b-8c6d-7e8f9a0b1c2d'");
   });
 });
