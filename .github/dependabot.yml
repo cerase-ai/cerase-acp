@@ -6,6 +6,12 @@ updates:
     schedule: { interval: weekly }
     open-pull-requests-limit: 5
     labels: [deps, js]
+    # The ACP SDK 2.x no longer exports ClientSideConnection, which
+    # src/session-manager.ts builds every session on, so its major moves with that
+    # file rather than inside the grouped bump.
+    ignore:
+      - dependency-name: "@agentclientprotocol/sdk"
+        update-types: ["version-update:semver-major"]
     # M-CI-COST-2: collapse all npm updates into one PR.
     groups:
       npm:
