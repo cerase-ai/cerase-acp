@@ -87,7 +87,7 @@ describe("a changed expect", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).toBe(0);
-      const report = parseInnerReport(run.output);
+      const report = parseInnerReport(run.report);
       expect(report.numTotalTests).toBe(3);
       const results = assertionResults(report);
       expect(results).toHaveLength(3);
@@ -123,7 +123,7 @@ describe("a changed expect", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).not.toBe(0);
-      const results = assertionResults(parseInnerReport(run.output));
+      const results = assertionResults(parseInnerReport(run.report));
       const failed = results.find((result) => result.title.includes("ACP-TABLE-FIXTURE-002"));
       expect(failed?.status).toBe("failed");
       expect(failed?.title).toContain("ACP-TABLE-FIXTURE-002");

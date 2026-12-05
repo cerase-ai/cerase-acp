@@ -133,7 +133,7 @@ describe("specTest.each", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).toBe(0);
-      const report = parseInnerReport(run.output);
+      const report = parseInnerReport(run.report);
       expect(report.numTotalTests).toBe(2);
       const titles = assertionTitles(report);
       expect(titles).toHaveLength(2);
@@ -173,7 +173,7 @@ describe("specTest.each", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).not.toBe(0);
-      const results = assertionResults(parseInnerReport(run.output));
+      const results = assertionResults(parseInnerReport(run.report));
       expect(results.find((result) => result.title.includes("ACP-FIXTURE-901"))?.status).toBe("passed");
       expect(results.find((result) => result.title.includes("ACP-FIXTURE-902"))?.status).toBe("failed");
 
@@ -204,8 +204,8 @@ describe("specTest.each", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).not.toBe(0);
-      expect(run.output).toContain(unknownId);
-      const results = assertionResults(parseInnerReport(run.output));
+      expect(run.report).toContain(unknownId);
+      const results = assertionResults(parseInnerReport(run.report));
       expect(results.find((result) => result.title.includes(unknownId))?.status).toBe("failed");
 
       const byId = ledgerById(readLedger(ledger));
@@ -231,7 +231,7 @@ describe("specTest.each", () => {
       const run = runInnerSpecTests(source, root, ledger);
 
       expect(run.status).toBe(0);
-      const report = parseInnerReport(run.output);
+      const report = parseInnerReport(run.report);
       expect(report.numTotalTests).toBe(2);
       const titles = assertionTitles(report);
       expect(titles).toHaveLength(2);

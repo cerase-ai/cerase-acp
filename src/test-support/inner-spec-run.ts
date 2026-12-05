@@ -26,6 +26,7 @@ export interface InnerReport {
 export interface InnerRun {
   status: number | null;
   output: string;
+  report: string;
 }
 
 export interface LedgerLine {
@@ -66,9 +67,17 @@ export function runInnerSpecTests(source: string, root: string, ledger: string):
 
   try {
     writeFileSync(testFile, source, "utf8");
+    const reportFile = join(temporaryDir(), "report.json");
     const result = spawnSync(
       join(REPOSITORY_ROOT, "node_modules", ".bin", "vitest"),
-      ["run", testFile, "--reporter=json"],
+      [
+        "run",
+        testFile,
+        "--reporter=json",
+        // vitest 5's json reporter writes to a file instead of stdout; one file per
+        // run keeps two concurrent inner runs from sharing the same report path.
+        `--outputFile=${reportFile}`,
+      ],
       {
         cwd: REPOSITORY_ROOT,
         env,
@@ -76,9 +85,16 @@ export function runInnerSpecTests(source: string, root: string, ledger: string):
         timeout: INNER_RUN_TIMEOUT - 5_000,
       },
     );
+    let report = "";
+    try {
+      report = readFileSync(reportFile, "utf8");
+    } catch {
+      report = "";
+    }
     return {
       status: result.status,
       output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
+      report,
     };
   } finally {
     rmSync(testFile, { force: true });

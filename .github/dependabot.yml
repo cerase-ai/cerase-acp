@@ -12,6 +12,17 @@ updates:
     ignore:
       - dependency-name: "@agentclientprotocol/sdk"
         update-types: ["version-update:semver-major"]
+      # @slack/bolt 5 brings @slack/socket-mode 3, which opens the Socket Mode
+      # WebSocket on undici and requires undici 7 or 8 as a peer, while the
+      # overrides in package.json keep undici on 6 because discord.js 14 needs it.
+      # Its major moves on its own once discord.js leaves undici 6.
+      - dependency-name: "@slack/bolt"
+        update-types: ["version-update:semver-major"]
+      # @types/node follows the Node line the image runs (node 22 in the
+      # Dockerfile): a later major types APIs that runtime lacks, and tsc would
+      # pass code that fails in the container. It moves with the image's node major.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     # M-CI-COST-2: collapse all npm updates into one PR.
     groups:
       npm:
