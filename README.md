@@ -205,7 +205,14 @@ allowlist gates `/internal/inject`.
    progress at the model's next step, and the running turn delivers the answer,
    waiting for that prompt too before it ends. The control-plane is told at that
    moment, as at a turn's end, so what the work asked so far reaches the person
-   on its own approval page. One that finds no prompt in flight, or a turn a
+   on its own approval page. That report carries no outcome. The one a turn
+   sends when it ends (`src/turn-ended.ts`) also says whether the answer and its
+   files reached the person, whether the person's own message opened the turn,
+   the session, and the last answer message the turn's own prompt received,
+   whose parent is the opening message or one the person wrote into the turn;
+   the bridge's own prompts to try again run inside the turn and are never named.
+   The bodies both repos test are cerase-core's
+   `control-plane/tests/fixtures/turn-ended-report.json`, vendored here. One that finds no prompt in flight, or a turn a
    scheduled message or a platform note started, waits for the turn to end and
    goes as its own. So does one written while the bridge has the session
    summarise before the turn's message (a summary left unfinished, under

@@ -800,16 +800,18 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
     // The end of every turn, so the control-plane can send the person one
     // approval link for the turn's actions. Wired on the same condition as the
     // gate above and for the same reason: without the internal bearer there is
-    // nothing to authenticate with.
+    // nothing to authenticate with. How the turn ended goes with it, for the
+    // control-plane's record of finished requests.
     //
     // The platform comes from the agent's own configuration, as it does for
     // the turn context above.
-    turnEnded: async (agentId, userId) => {
+    turnEnded: async (agentId, userId, outcome) => {
       const platform = config.agents.find((a) => a.id === agentId)?.channel;
       await postTurnEnded(
         agentId,
         { platform, platformUserId: userId },
         { controlPlaneUrl, internalSecret: requireControlPlaneSecret(), bridgeSecret: acpInjectSecret },
+        outcome,
       );
     },
     // How the assistant's previous conversation ended, for a new one. Wired on

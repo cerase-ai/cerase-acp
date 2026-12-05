@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { BridgeConfig } from "./config.js";
 import { Dispatcher } from "./dispatcher.js";
 import { SessionManager } from "./session-manager.js";
+import { specTest } from "./test-support/spec-rows.js";
+import type { TurnOutcome } from "./turn-ended.js";
 import { TurnMetaTracker } from "./turn-meta.js";
 
 const FAKE_CHILD = fileURLToPath(new URL("./__tests__/fake-acp-child.mjs", import.meta.url));
@@ -64,7 +66,7 @@ interface HarnessOptions {
   onFirstDeliveryStart?: () => void;
   onFirstDeliveryEnd?: () => void;
   /** Called each time the control-plane is told the work so far is over. */
-  turnEnded?: () => void;
+  turnEnded?: (agentId: string, userId: string, outcome?: TurnOutcome) => void;
 }
 
 function makeHarness(opts: HarnessOptions = {}): Harness {
@@ -101,7 +103,8 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
     config,
     sessionManager: manager,
     turnMeta: new TurnMetaTracker(),
-    turnEnded: async () => opts.turnEnded?.(),
+    turnEnded: async (agentId: string, userId: string, outcome?: TurnOutcome) =>
+      opts.turnEnded?.(agentId, userId, outcome),
     resolveSendTarget: () => async (text) => {
       const first = deliveries === 0;
       deliveries += 1;
@@ -348,6 +351,40 @@ describe("a message written while the previous work runs", () => {
     expect(told.some((entry) => entry.loop === 1 && entry.answer)).toBe(false);
     await Promise.all([first, second]);
     expect(ended).toBe(2);
+  });
+
+  specTest("ACP-TURN-060", "reports the join without an outcome and the work's end with one", async (row) => {
+    const [joiner] = row.quoted("when");
+    const reports: Array<{ outcome?: TurnOutcome; answered: boolean }> = [];
+    harness = makeHarness({
+      turnEnded: (_agentId, _userId, outcome) => {
+        const answered = harness!.readLog().some((entry) => entry.loop === 1 && entry.answer);
+        reports.push({ outcome, answered });
+      },
+    });
+    const { dispatcher } = harness;
+
+    const first = dispatcher.handleMessage("doc-qa", "111", "first");
+    await harness.waitFor(
+      (entries) =>
+        entries.some(
+          (entry) => entry.loop === 1 && !entry.answer && entry.taken.some((t) => personPart(t) === "first"),
+        ),
+      "the first work's first tool step",
+    );
+    const second = dispatcher.handleMessage("doc-qa", "111", joiner!);
+    await harness.waitFor(
+      (entries) => reports.length === 1 || entries.some((entry) => entry.loop === 1 && entry.answer),
+      "the control-plane told, or the work answering",
+    );
+    await Promise.all([first, second]);
+
+    const n = reports.length;
+    const firstReport = reports[0];
+    const lastReport = reports[n - 1];
+    const firstBeforeAnswer = firstReport !== undefined && !firstReport.answered;
+    const observed = `the control-plane is told ${n === 2 ? "twice" : `${n} times`}: with ${firstReport?.outcome === undefined ? "no outcome" : "an outcome"} when "${joiner}" joins the work, ${firstBeforeAnswer ? "before" : "after"} the work answers, and with ok ${lastReport?.outcome?.ok} and by_person ${lastReport?.outcome?.byPerson} when the work ends`;
+    expect(observed).toBe(row.expect);
   });
 
   it("does not take a scheduled message into the work, nor mark it", async () => {

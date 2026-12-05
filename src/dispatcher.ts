@@ -62,6 +62,7 @@ import {
   withOpeningFence,
 } from "./tool-call-markup.js";
 import type { ToolStep } from "./tool-step.js";
+import type { TurnOutcome } from "./turn-ended.js";
 import { detectLanguage, personWords, type SupportedLang, type TurnMetaTracker } from "./turn-meta.js";
 import { TurnStatus } from "./turn-status.js";
 import { isTranscribableAudio, voiceTranscriptLine } from "./voice-transcript.js";
@@ -155,9 +156,11 @@ export interface DispatcherDeps {
    * approval link for the turn's actions. Optional for the same reason
    * `turnContext` is: the test-injection dispatcher has no control-plane, and a
    * turn is worth more than the link. Called once at the end of every turn it
-   * runs, failed ones included, and not awaited.
+   * runs, failed ones included, and not awaited. Every turn's end passes how it
+   * ended; the report a message makes when it joins work in progress passes
+   * none, because that work has not ended.
    */
-  turnEnded?: (agentId: string, userId: string) => Promise<void>;
+  turnEnded?: (agentId: string, userId: string, outcome?: TurnOutcome) => Promise<void>;
   /**
    * How the assistant's previous conversation ended, for the first message of a
    * new one. Optional: the test-injection dispatcher has no control-plane, and a
@@ -433,6 +436,8 @@ interface ReplyStream {
   endedInOtherScript: () => boolean;
   /** True when the last message the stream judged by its message id was a summary. */
   endedOnSummary: () => boolean;
+  /** The id of the last message the stream took as an answer, if any. */
+  answerMessageId: () => string | undefined;
 }
 
 /** One message whose kind a reply stream is deciding: see `Dispatcher.replyStream`. */
@@ -904,24 +909,39 @@ export class Dispatcher {
     const { release, waited } = await this.turnInOrder(agentId, userId);
     if (person) this.byPersonNow.add(conversationKey);
     status ??= line && this.turnStatus(agentId, userId, text, line);
+    // Whether the turn's answer reached the person and the answer message its
+    // own prompt received; `answer` fills both in. The turn's report says how
+    // it ended from them.
+    const finished: { answered: boolean; messageId?: string } = { answered: false };
+    let result: DeliveryResult | undefined;
     try {
       // A bridge that began to stop while this message waited keeps it for
       // the next one: the assistant has not seen it.
       if (this.stopping) return await this.keepForNextBridge(agentId, userId, text, receivedAt);
-      return await this.answer(agentId, userId, text, receivedAt, send, status, {
+      result = await this.answer(agentId, userId, text, receivedAt, send, status, {
         writtenAt: person && waited ? receivedAt : undefined,
         prepared,
         holdFailureCopy: options?.holdFailureCopy,
         failureLabel: options?.failureLabel,
+        finished,
       });
+      return result;
     } finally {
       // After the turn's last follow-up, and not awaited: a status line the
       // channel is slow to take down holds up neither this turn's result nor
       // the next turn of the conversation.
       void status?.close();
       this.byPersonNow.delete(conversationKey);
+      // Read before the release, so the session is still the one the turn ran
+      // in; a test double may not offer it.
+      const sessionId = typeof sm.currentSessionId === "function" ? sm.currentSessionId(agentId, userId) : undefined;
       release();
-      this.reportTurnEnded(agentId, userId);
+      this.reportTurnEnded(agentId, userId, {
+        ok: result?.ok === true && finished.answered,
+        byPerson: person,
+        ...(sessionId ? { sessionId } : {}),
+        ...(finished.messageId ? { messageId: finished.messageId } : {}),
+      });
     }
   }
 
@@ -931,8 +951,8 @@ export class Dispatcher {
    * cannot hear it must hold up neither this turn's result nor the next turn of
    * the conversation.
    */
-  private reportTurnEnded(agentId: string, userId: string): void {
-    void this.deps.turnEnded?.(agentId, userId)?.catch((err) => {
+  private reportTurnEnded(agentId: string, userId: string, outcome?: TurnOutcome): void {
+    void this.deps.turnEnded?.(agentId, userId, outcome)?.catch((err) => {
       logger.warn({ err, agentId, userId }, "the turn's end could not be reported to the control-plane");
     });
   }
@@ -1117,6 +1137,8 @@ export class Dispatcher {
       prepared?: PreparedPrompt;
       holdFailureCopy?: boolean;
       failureLabel?: string;
+      /** Filled in with whether the answer reached the person and its message id. */
+      finished?: { answered: boolean; messageId?: string };
     } = {},
   ): Promise<DeliveryResult> {
     // Behind any turn of this conversation still waiting out a restart.
@@ -1141,6 +1163,10 @@ export class Dispatcher {
     // words, without what the bridge or the console added to the message.
     const judgeScript = personWritesLatin(personWords(text));
     let { queue, reply } = this.openReply(agentId, userId, send, text, judgeScript);
+    // The answer message the turn's own prompt received. Only the opening
+    // prompt sets it: the later prompts are the bridge's own, and their
+    // messages' parent is a prompt the bridge wrote.
+    let openingAnswer: string | undefined;
 
     // Built once: a message that tried to join the work in progress and fell
     // back keeps the prefix and context built for that try, so the mark of
@@ -1197,6 +1223,9 @@ export class Dispatcher {
     // a session that outgrew its summary. What it already sent stays sent;
     // what it held back is dropped, because the next try answers in full.
     const cut = async () => {
+      // What this try answered stays the turn's answer if the next one does not
+      // answer at all.
+      openingAnswer = reply.answerMessageId() ?? openingAnswer;
       reply.discard();
       const drained = await queue.drain();
       if (!drained.ok) drainResult = drained;
@@ -1230,6 +1259,8 @@ export class Dispatcher {
           const fresh = await this.startOver(agentId, userId, send, text);
           startedOver = fresh.delivery;
           note = fresh.note;
+          // That session is gone, and its answer with it.
+          openingAnswer = undefined;
         } finally {
           waiting();
         }
@@ -1257,6 +1288,9 @@ export class Dispatcher {
       if (drainResult.ok) drainResult = last;
       produced = produced && this.spoke(queue, last, reply);
     }
+    // The opening prompt is the turn's own: its answer messages' parent is the
+    // message that opened the turn, or one the person wrote into it.
+    openingAnswer = reply.answerMessageId() ?? openingAnswer;
     if (keep) {
       this.deps.attachOutcomes?.take(agentId, userId);
       return this.keepForNextBridge(agentId, userId, text, receivedAt);
@@ -1323,6 +1357,12 @@ export class Dispatcher {
         if (drainResult.ok) drainResult = drained;
         produced = produced && this.spoke(queue, drained, reply);
       }
+    }
+    // The retries after an empty turn are the bridge's own prompts, so the
+    // turn still answers with the opening prompt's message, if it had one.
+    if (opts.finished) {
+      opts.finished.answered = produced;
+      opts.finished.messageId = openingAnswer;
     }
     // An answer that ended as a tool call written out as text was held back,
     // not sent. The assistant gets one more try on the same session; when that
@@ -1919,6 +1959,9 @@ export class Dispatcher {
       },
     });
     let messageId: string | undefined;
+    // The id of the last message the stream took as an answer. A summary is
+    // not an answer, so it never replaces this.
+    let answerMessageId: string | undefined;
     // The message whose kind is being decided: its text waits here rather than
     // in the buffer, because a summary must be dropped whole and an answer must
     // keep its place in the stream.
@@ -2008,7 +2051,10 @@ export class Dispatcher {
       // whole and dropped when its message ends.
       endedOnSummary = message.kind === "summary";
       if (message.kind === "summary") message.text += text;
-      else buffer.push(text);
+      else {
+        answerMessageId = id;
+        buffer.push(text);
+      }
     };
 
     return {
@@ -2066,7 +2112,10 @@ export class Dispatcher {
           buffer.release();
           fenceOpen = false;
         }
-        if (next) messageId = next;
+        if (next) {
+          messageId = next;
+          answerMessageId = next;
+        }
         buffer.push(text);
         return true;
       },
@@ -2086,6 +2135,7 @@ export class Dispatcher {
       endedInMarkup: () => endedInMarkup,
       endedInOtherScript: () => endedInOtherScript,
       endedOnSummary: () => endedOnSummary,
+      answerMessageId: () => answerMessageId,
     };
   }
 
