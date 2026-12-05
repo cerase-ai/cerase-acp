@@ -33,13 +33,19 @@
 # which is the correct outcome: nobody can say what a group contains from one
 # field, and a person opening it can.
 #
-# Every run on the pull request's commit is the gate. The merge waits until each
-# other workflow run on that commit has finished and merges only when all of
-# them succeeded, so an update that breaks the build, or an image that does not
-# start, stays open with a red on it, which is the outcome an operator should
-# see. Waiting on `--auto` is not enough: with no required checks the gh CLI
-# merges a mergeable pull request at once, and branch protection, the only way
-# to require a check, is not available to a private repository on a free plan.
+# Every run on the pull request's commit is the gate, and the merge happens on
+# one of two paths. On a public repository this job waits for the other runs
+# itself and then asks `gh pr merge --auto` to merge. On a private repository
+# `--auto` needs a setting a free organisation cannot enable, and a job that
+# waited would bill runner minutes for the whole wait, so this job only records
+# its decision. The `merge-when-green` job, started by each run that completes
+# on a Dependabot branch, merges the commit once every run on it has succeeded
+# and dispatches the self-heal to publish it. On `cerase-core` neither path
+# merges: its dependency updates go in with other work, because every merge to
+# its main is a publish. `--auto` alone is not the gate: with no required checks
+# the gh CLI merges a mergeable pull request at once, and branch protection, the
+# only way to require a check, is not available to a private repository on a
+# free plan.
 name: Dependabot auto-merge
 
 # The mapping form, not the scalar `on: pull_request_target`.
@@ -51,6 +57,12 @@ name: Dependabot auto-merge
 # there. Uniform shape, one less thing for a reader to special-case.
 on:
   pull_request_target:
+  # Each completed run on a Dependabot branch starts the private path, which
+  # has to run after the checks have finished.
+  workflow_run:
+    workflows: ['**']
+    types: [completed]
+    branches: ['dependabot/**']
 
 # Reading the runs on the commit needs `actions: read`; a permissions block
 # grants nothing it does not name.
@@ -59,16 +71,17 @@ permissions:
   contents: write
   pull-requests: write
 
-# A newer commit on the pull request replaces the wait on the older one, and
-# `--match-head-commit` below refuses a merge the older wait would still attempt.
-concurrency:
-  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   merge:
-    if: github.actor == 'dependabot[bot]'
+    if: github.event_name == 'pull_request_target' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    # A newer commit on the pull request replaces the wait on the older one, and
+    # `--match-head-commit` below refuses a merge the older wait would still attempt.
+    # The group lives on this job, not the workflow: a skipped job of the other
+    # path must not join or cancel a wait this job is holding.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     # The bound on the wait: a run that never finishes leaves the pull request
     # open with this job red, rather than a runner waiting for ever.
     timeout-minutes: 120
@@ -107,6 +120,92 @@ jobs:
           DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
           NEW_VERSION: ${{ steps.meta.outputs.new-version }}
 
+      # A repository whose image installs from a lock file is not changed by a
+      # bump to the file that only feeds that lock. The step compares the changed
+      # paths with the tree at the head commit, so a lock the update leaves alone
+      # stops the merge and a lock the update rewrites does not.
+      - name: Does the image install from a lock this update leaves as it was
+        id: lock
+        run: |
+          set -uo pipefail
+          if ! files="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --paginate --jq '.[].filename')"; then
+            echo "reaches=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! tree="$(gh api "repos/${REPO}/git/trees/${HEAD_SHA}?recursive=1" --jq 'if .truncated then error("truncated") else (.tree[] | select(.type == "blob") | .path) end')"; then
+            echo "reaches=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          untouched=""
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            dir="$(dirname "$file")"
+            [ "$dir" = "." ] && dir=""
+            base="$(basename "$file")"
+            stem="${base%.*}"
+            twin="${dir:+$dir/}${stem}.lock"
+            [ "$twin" = "$file" ] && continue
+            printf '%s\n' "$tree" | grep -Fxq -- "$twin" || continue
+            printf '%s\n' "$files" | grep -Fxq -- "$twin" && continue
+            untouched="${untouched}${untouched:+ }$twin"
+          done <<< "$files"
+
+          if [ -n "$untouched" ]; then
+            echo "reaches=no" >> "$GITHUB_OUTPUT"
+            echo "untouched=$untouched" >> "$GITHUB_OUTPUT"
+          else
+            echo "reaches=yes" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The decision is one script so both paths read the same answer, and the
+      # reason is written with it rather than reconstructed by whichever step
+      # reports the outcome.
+      - name: Is this update one to merge
+        id: verdict
+        run: |
+          set -uo pipefail
+
+          merge=no
+          if [ "$STABLE" = "yes" ] && {
+              [ "$UPDATE_TYPE" = "version-update:semver-patch" ] ||
+              [ "$UPDATE_TYPE" = "version-update:semver-minor" ];
+            } && [ "$REACHES" = "yes" ]; then
+            merge=yes
+            why=""
+          elif [ "$STABLE" = "no" ]; then
+            why="it moves to a pre-release (\`${PRERELEASE}\`). A beta is not a release, and on 2026-09-26 one merged as a minor stopped every machine reading the console."
+          elif [ "$STABLE" != "yes" ]; then
+            why="the new versions could not be read, so nothing here can tell whether one is a pre-release."
+          elif [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
+            why='a major is not auto-merged. A major is an API change wearing a version number, and it belongs to whoever has to fix what it breaks.'
+          elif [ "$UPDATE_TYPE" != "version-update:semver-patch" ] && [ "$UPDATE_TYPE" != "version-update:semver-minor" ]; then
+            why="this PR reports no single update type (\`${UPDATE_TYPE:-empty}\`, group \`${GROUP:-none}\`), so nothing here can tell whether it contains a major. On 2026-09-08 a group in exactly this shape carried two majors, was auto-merged, and stopped this repo publishing any image for a day."
+          elif [ "$REACHES" = "no" ]; then
+            why="the image installs from \`${UNTOUCHED}\`, which this update leaves as it was, so merging it changes nothing the image runs. Relock it instead."
+          elif [ "$REACHES" != "yes" ]; then
+            why="the files this update changes could not be read, so nothing here can tell whether the image installs from a lock it leaves as it was."
+          fi
+
+          {
+            echo "merge=$merge"
+            echo "why<<DELIM"
+            echo "$why"
+            echo "DELIM"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          GROUP: ${{ steps.meta.outputs.dependency-group }}
+          STABLE: ${{ steps.pre.outputs.stable }}
+          PRERELEASE: ${{ steps.pre.outputs.prerelease }}
+          REACHES: ${{ steps.lock.outputs.reaches }}
+          UNTOUCHED: ${{ steps.lock.outputs.untouched }}
+
       # The merge waits for every other workflow run on the pull request's head
       # commit to finish, and merges only when each one succeeded.
       #
@@ -119,10 +218,7 @@ jobs:
       # the commit that was checked, and `--auto` still queues it behind any
       # required check a repository has.
       - name: Wait for this commit's other runs, then merge
-        if: >-
-          steps.pre.outputs.stable == 'yes' && (
-          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
-          steps.meta.outputs.update-type == 'version-update:semver-minor')
+        if: steps.verdict.outputs.merge == 'yes' && !github.event.repository.private
         run: |
           set -uo pipefail
           poll="${CERASE_AUTO_MERGE_POLL_SECONDS:-30}"
@@ -184,32 +280,221 @@ jobs:
           WORKFLOW: ${{ github.workflow }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Everything the allow-list did not take. A major says so; a group says
-      # what it is instead of being described as a major it may not be — the
-      # comment has to be true for a reader who opens the PR and counts nine
-      # dependencies in it.
-      - name: Say why it was left alone
+      # On a private repository this step records the decision and nothing waits:
+      # the merging job reads this step's name and conclusion through the API once
+      # the runs on the commit have finished.
+      - name: 'Decided: merge once every run on the commit has succeeded'
         if: >-
-          steps.pre.outputs.stable != 'yes' || (
-          steps.meta.outputs.update-type != 'version-update:semver-patch' &&
-          steps.meta.outputs.update-type != 'version-update:semver-minor')
+          steps.verdict.outputs.merge == 'yes' &&
+          github.event.repository.private &&
+          github.event.repository.name != 'cerase-core'
         run: |
-          set -uo pipefail
-          if [ "$STABLE" = "no" ]; then
-            motivo="it moves to a pre-release (\`${PRERELEASE}\`). A beta is not a release, and on 2026-09-26 one merged as a minor stopped every machine reading the console."
-          elif [ "$STABLE" != "yes" ]; then
-            motivo="the new versions could not be read, so nothing here can tell whether one is a pre-release."
-          elif [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
-            motivo='a major is not auto-merged. A major is an API change wearing a version number, and it belongs to whoever has to fix what it breaks.'
-          else
-            motivo="this PR reports no single update type (\`${UPDATE_TYPE:-empty}\`, group \`${GROUP:-none}\`), so nothing here can tell whether it contains a major. On 2026-09-08 a group in exactly this shape carried two majors, was auto-merged, and stopped this repo publishing any image for a day."
-          fi
-          gh pr comment "$PR_URL" --body \
-            "Left open deliberately: $motivo See \`.github/workflows/dependabot-auto-merge.yml\`."
+          echo "This update merges once every run on ${HEAD_SHA} has succeeded; the run that finishes last starts the job that merges it, because on a private repository nothing can wait here for free." >> "$GITHUB_STEP_SUMMARY"
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+      # Core's main is a publish, so its dependency updates are merged with other
+      # work rather than by this workflow.
+      - name: Say why core merges nothing here
+        if: github.event.repository.name == 'cerase-core'
+        run: |
+          {
+            echo "## Not merged"
+            echo
+            echo "Core's dependency updates are merged with other work, because every merge to its main is a publish of its images."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Everything the allow-list did not take, with the reason the verdict step
+      # recorded.
+      - name: Say why it was left alone
+        if: steps.verdict.outputs.merge != 'yes'
+        run: |
+          gh pr comment "$PR_URL" --body "Left open deliberately: ${WHY} See \`.github/workflows/dependabot-auto-merge.yml\`."
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
-          GROUP: ${{ steps.meta.outputs.dependency-group }}
-          STABLE: ${{ steps.pre.outputs.stable }}
-          PRERELEASE: ${{ steps.pre.outputs.prerelease }}
+          WHY: ${{ steps.verdict.outputs.why }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The private path merges only a commit whose deciding run said yes and whose
+  # other runs all succeeded. Two completions that land together are serialised,
+  # and the second finds the pull request closed.
+  merge-when-green:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.repository.private &&
+      github.event.repository.name != 'cerase-core' &&
+      github.event.workflow_run.event != 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["success", "skipped", "neutral"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: dependabot-merge-when-green-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      # A read that fails is never a pass: each list is read three times, and a
+      # failure after that leaves the pull request open with the reason. The
+      # deciding run is waited for, up to five minutes, because nothing documented
+      # says its own completion starts this workflow again. Every other run's
+      # completion does, so a check that has not finished stops this job instead.
+      - name: Has this workflow decided to merge the commit, and has every other run on it succeeded
+        id: ask
+        run: |
+          set -uo pipefail
+          poll="${CERASE_AUTO_MERGE_POLL_SECONDS:-10}"
+
+          stop() {
+            {
+              echo "## Not merged"
+              echo
+              printf '%s\n' "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "merge=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          read3() {
+            local n=0 out=""
+            shift
+            while :; do
+              if out="$("$@")"; then
+                printf '%s' "$out"
+                return 0
+              fi
+              n=$((n + 1))
+              [ "$n" -ge 3 ] && return 1
+              sleep "$poll"
+            done
+          }
+
+          if ! pulls="$(read3 "the open pull requests" gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:${HEAD_BRANCH}&per_page=100" --jq '.[] | [.number, .user.login, .head.sha, .html_url] | @tsv')"; then
+            stop "The open pull requests for ${HEAD_BRANCH} could not be read after three tries."
+          fi
+          if [ -z "$pulls" ]; then
+            stop "No open pull request on ${HEAD_BRANCH} is waiting to merge."
+          fi
+          if [ "$(printf '%s\n' "$pulls" | wc -l)" -ne 1 ]; then
+            stop "More than one open pull request on ${HEAD_BRANCH} matches, so none of them is this path's."
+          fi
+          IFS=$'\t' read -r pr_number pr_author pr_head pr_url <<< "$pulls"
+          if [ "$pr_author" != 'dependabot[bot]' ]; then
+            stop "Pull request #${pr_number} was opened by ${pr_author}, not by Dependabot, so this path leaves it alone."
+          fi
+          if [ "$pr_head" != "$HEAD_SHA" ]; then
+            stop "Pull request #${pr_number} has moved on to ${pr_head}; the runs on that newer commit decide."
+          fi
+
+          reads=0
+          while :; do
+            decided_id=""
+            decided_status=""
+            others=""
+            if ! runs="$(read3 "the runs on the commit" gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=100" --jq '.workflow_runs[] | [.id, .name, .event, .status, (.conclusion // "")] | @tsv')"; then
+              stop "The runs on ${HEAD_SHA} could not be read after three tries."
+            fi
+
+            while IFS=$'\t' read -r id name event status conclusion; do
+              [ -n "$id" ] || continue
+              if [ "$name" = "$WORKFLOW" ] && [ "$event" = "pull_request_target" ]; then
+                if [ -z "$decided_id" ]; then
+                  decided_id="$id"
+                  decided_status="$status"
+                fi
+              elif [ "$name" != "$WORKFLOW" ]; then
+                others="${others}${id}"$'\t'"${name}"$'\t'"${event}"$'\t'"${status}"$'\t'"${conclusion}"$'\n'
+              fi
+            done <<< "$runs"
+
+            if [ -z "$decided_id" ]; then
+              stop "No run of this workflow on ${HEAD_SHA} has decided this update."
+            fi
+            if [ "$decided_status" = "completed" ]; then
+              break
+            fi
+            reads=$((reads + 1))
+            if [ "$reads" -ge 30 ]; then
+              stop "The deciding run on ${HEAD_SHA} has not completed after five minutes, so nothing here can tell what it decided."
+            fi
+            sleep "$poll"
+          done
+          if [ -z "$others" ]; then
+            stop "No other workflow ran on ${HEAD_SHA}, so nothing has checked this update."
+          fi
+
+          waiting=""
+          failed=""
+          while IFS=$'\t' read -r id name event status conclusion; do
+            [ -n "$id" ] || continue
+            if [ "$status" != "completed" ]; then
+              waiting="${waiting}${waiting:+, }${name} (${status})"
+            elif [ "$conclusion" != "success" ] && [ "$conclusion" != "skipped" ] && [ "$conclusion" != "neutral" ]; then
+              failed="${failed}${failed:+, }${name} (${conclusion})"
+            fi
+          done <<< "$others"
+          if [ -n "$waiting" ]; then
+            stop "On ${HEAD_SHA}, ${waiting} has not finished, so nothing here can tell whether it succeeded."
+          fi
+          if [ -n "$failed" ]; then
+            stop "On ${HEAD_SHA}, ${failed} did not succeed, and an update merges only after every run on its commit has."
+          fi
+
+          if ! decision="$(read3 "the deciding run's steps" gh api "repos/${REPO}/actions/runs/${decided_id}/jobs" --jq '.jobs[].steps[] | select(.name == env.DECIDED) | .conclusion')"; then
+            stop "The steps of the deciding run ${decided_id} could not be read after three tries."
+          fi
+          decision="$(printf '%s\n' "$decision" | sed -n '1p')"
+          if [ "$decision" = "success" ]; then
+            echo "merge=yes" >> "$GITHUB_OUTPUT"
+            echo "pr_url=${pr_url}" >> "$GITHUB_OUTPUT"
+          elif [ "$decision" = "skipped" ]; then
+            stop "This workflow left the pull request open, and its comment says why."
+          else
+            stop "The deciding run ${decided_id} has no step named \"${DECIDED}\"."
+          fi
+        env:
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW: ${{ github.workflow }}
+          DECIDED: 'Decided: merge once every run on the commit has succeeded'
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # No --auto here: that flag needs the repository setting the private path
+      # exists without. The merge uses the token, which raises no push event, so
+      # the self-heal is dispatched to start the publish the merge does not.
+      - name: Merge it, and start the publish this merge does not start
+        if: steps.ask.outputs.merge == 'yes'
+        run: |
+          set -uo pipefail
+          if gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"; then
+            echo "Merged ${HEAD_SHA}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## Not merged, and this is not a failure"
+              echo
+              echo "Every run on the commit succeeded and the merge was refused: the"
+              echo "pull request moved past that commit, another run merged it first,"
+              echo "or it cannot be merged as it stands. The PR stays open for a person."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if gh workflow run publish-self-heal.yml --repo "$REPO" --ref "$DEFAULT_BRANCH"; then
+            echo "The self-heal publishes the merged commit unless the publish ignores every path it changed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## Merged, and its publish was not started"
+              echo
+              echo "The self-heal's morning run publishes it, and until then no image carries it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+        env:
+          PR_URL: ${{ steps.ask.outputs.pr_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
