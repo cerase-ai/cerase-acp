@@ -42,6 +42,7 @@ export interface NoteTurnOptions {
   byPerson?: boolean;
   holdFailureCopy?: boolean;
   failureLabel?: string;
+  outcomeRef?: string;
 }
 
 /** The part of the dispatcher the coalescer drives. */

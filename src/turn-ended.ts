@@ -19,6 +19,8 @@ export interface TurnOutcome {
    * ran.
    */
   messageId?: string;
+  /** The ref the inject that asked for this turn named, for a turn the control-plane asked for. */
+  outcomeRef?: string;
 }
 
 export interface TurnEndedOptions {
@@ -48,6 +50,7 @@ export async function postTurnEnded(
     by_person?: boolean;
     session_id?: string;
     message_id?: string;
+    outcome_ref?: string;
   } = {};
   if (identity.platform !== undefined) body.platform = identity.platform;
   if (identity.platformUserId !== undefined) body.platform_user_id = identity.platformUserId;
@@ -56,6 +59,7 @@ export async function postTurnEnded(
     body.by_person = outcome.byPerson;
     if (outcome.sessionId !== undefined) body.session_id = outcome.sessionId;
     if (outcome.messageId !== undefined) body.message_id = outcome.messageId;
+    if (outcome.outcomeRef !== undefined) body.outcome_ref = outcome.outcomeRef;
   }
 
   const url = `${opts.controlPlaneUrl.replace(/\/$/, "")}/api/internal/turn-ended/${encodeURIComponent(agentId)}`;

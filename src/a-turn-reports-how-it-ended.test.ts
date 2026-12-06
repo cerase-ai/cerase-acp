@@ -20,6 +20,7 @@ interface Body {
   by_person?: boolean;
   session_id?: string;
   message_id?: string;
+  outcome_ref?: string;
 }
 
 type Update = Parameters<SessionUpdateHandler>[0];
@@ -99,13 +100,19 @@ function dispatcher(mgr: SessionManager, fetchImpl: typeof fetch, send: Send): D
 function observedReport(bodies: Body[]): string {
   const n = bodies.length;
   const b = bodies[n - 1]!;
-  return `the turn's end is reported ${n === 1 ? "once" : `${n} times`}, with ok ${b.ok}, by_person ${b.by_person}, session_id "${b.session_id}" and ${b.message_id === undefined ? "no message_id" : `message_id "${b.message_id}"`}`;
+  const session = `session_id "${b.session_id}"`;
+  const message = b.message_id === undefined ? "no message_id" : `message_id "${b.message_id}"`;
+  const ending =
+    b.outcome_ref === undefined
+      ? `${session} and ${message}`
+      : `${session}, ${message} and outcome_ref "${b.outcome_ref}"`;
+  return `the turn's end is reported ${n === 1 ? "once" : `${n} times`}, with ok ${b.ok}, by_person ${b.by_person}, ${ending}`;
 }
 
 async function turn(
   replies: Chunk[][],
   sessionId: string,
-  opts: { text: string; byPerson?: boolean; send?: Send },
+  opts: { text: string; byPerson?: boolean; outcomeRef?: string; send?: Send },
 ): Promise<{ bodies: Body[]; prompts: string[]; sent: string[] }> {
   const { mgr, prompts } = scripted(replies, sessionId);
   const recording = recordingFetch();
@@ -117,12 +124,15 @@ async function turn(
       return { ok: true };
     });
   const d = dispatcher(mgr, recording.fetchImpl, send);
+  const handleOptions: { byPerson?: boolean; outcomeRef?: string } = {};
+  if (opts.byPerson === false) handleOptions.byPerson = false;
+  if (opts.outcomeRef !== undefined) handleOptions.outcomeRef = opts.outcomeRef;
   await d.handleMessage(
     "doc-qa",
     "111",
     opts.text,
     Date.now(),
-    opts.byPerson === false ? { byPerson: false } : undefined,
+    Object.keys(handleOptions).length > 0 ? handleOptions : undefined,
   );
   await vi.waitFor(() => expect(recording.bodies().length).toBeGreaterThan(0));
   return { bodies: recording.bodies(), prompts, sent };
@@ -168,6 +178,16 @@ describe("a turn reports how it ended", () => {
     const { bodies } = await turn([[{ messageId, text: answer! }]], sessionId!, {
       text: words!,
       byPerson: false,
+    });
+    expect(observedReport(bodies)).toBe(row.expect);
+  });
+
+  specTest("ACP-TURN-062", "a scheduled message's outcome_ref is reported", async (row) => {
+    const [words, outcomeRef, answer, messageId, sessionId] = row.quoted("when");
+    const { bodies } = await turn([[{ messageId, text: answer! }]], sessionId!, {
+      text: words!,
+      byPerson: false,
+      outcomeRef: outcomeRef!,
     });
     expect(observedReport(bodies)).toBe(row.expect);
   });

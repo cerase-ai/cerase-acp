@@ -13,6 +13,7 @@ interface FakeHandledOptions {
   byPerson?: boolean;
   holdFailureCopy?: boolean;
   failureLabel?: string;
+  outcomeRef?: string;
 }
 
 // Minimal Dispatcher fake — records the calls the endpoint makes.
@@ -1195,6 +1196,41 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
     await vi.waitFor(() => expect(reportOutcome).toHaveBeenCalledTimes(1));
     expect(reportOutcome).toHaveBeenCalledWith(REF, { ok: true });
   });
+
+  specTest(
+    "ACP-TURN-063",
+    "hands the inject's outcome_ref to both tries, and none for an inject without one",
+    async (row) => {
+      const [ref] = row.quoted("when");
+      const calls = await start([
+        { ok: false, retryable: true, error: new Error(FIRST_ERROR) },
+        { ok: true },
+        { ok: true },
+      ]);
+
+      const first = await post({
+        agent_id: "a1",
+        user_id: "u1",
+        text: "manda la rassegna",
+        surface_in_chat: false,
+        outcome_ref: ref,
+      });
+      expect(first.status).toBe(202);
+      await vi.waitFor(() => expect(calls.handled).toHaveLength(2));
+
+      const second = await post({ agent_id: "a1", user_id: "u1", text: "di nuovo", surface_in_chat: false });
+      expect(second.status).toBe(202);
+      await vi.waitFor(() => expect(calls.handled).toHaveLength(3));
+
+      const [firstTry, secondTry, secondInject] = calls.handledOptions.map((options) => options?.outcomeRef);
+      const bothTries = firstTry === ref && secondTry === ref;
+      const observed =
+        bothTries && secondInject === undefined
+          ? `the dispatcher is handed outcome_ref "${firstTry}" on both tries of the first, and no outcome_ref for the second`
+          : `the dispatcher is handed ${JSON.stringify(firstTry)} on the first try, ${JSON.stringify(secondTry)} on the second, and ${secondInject === undefined ? "no outcome_ref" : `outcome_ref ${JSON.stringify(secondInject)}`} for the second`;
+      expect(observed).toBe(row.expect);
+    },
+  );
 
   it("reports only the second try's failure, with the copy naming the scheduled message", async () => {
     const calls = await start([

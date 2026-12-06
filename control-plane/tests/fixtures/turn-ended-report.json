@@ -2,7 +2,7 @@
   "about": [
     "The report the DM bridge (cerase-acp) sends to POST /api/internal/turn-ended/{agent} when a turn ends, and the bodies the control-plane takes and refuses.",
     "platform and platform_user_id name the person the turn was for. ok, by_person, session_id and message_id say how the turn ended. A bridge older than those four sends none of them, and so does the report a message makes when it joins a turn still running: that report closes the approvals of the work so far, and the turn's own report follows when the turn ends.",
-    "ok is true only when the answer and every file it carried reached the person. by_person is true only when the turn was opened by the person's own message: it is false for a scheduled message and for a platform note. The bridge's own prompts to try again run inside the turn that needed them and open no turn of their own. session_id is the opencode session the turn ran in. message_id is the last answer message the turn's own prompt received, so its parent is the message that opened the turn or one the person wrote into the turn while it ran; it is left out when the turn's own prompt received no answer message, as when only the bridge's prompt to try again was answered.",
+    "ok is true only when the answer and every file it carried reached the person. by_person is true only when the turn was opened by the person's own message: it is false for a scheduled message and for a platform note. The bridge's own prompts to try again run inside the turn that needed them and open no turn of their own. session_id is the opencode session the turn ran in. message_id is the last answer message the turn's own prompt received, so its parent is the message that opened the turn or one the person wrote into the turn while it ran; it is left out when the turn's own prompt received no answer message, as when only the bridge's prompt to try again was answered. outcome_ref is sent only for a turn the control-plane asked for through an inject that named one: a routine's fire names it as scheduled-message:<the routine's id>:<the fire's number>, the ref the inject carried.",
     "Each body under 'taken' is answered 200 and does what a report with only platform and platform_user_id does. Each body under 'refused' is answered 422.",
     "This file is cerase-core's. cerase-acp carries a copy written by scripts/sync-tooling.sh and pinned in its scripts/TOOLING.sha256: edit it here, then re-sync."
   ],
@@ -63,6 +63,18 @@
         "session_id": "ses_7c41d0a9e2f6",
         "message_id": "msg_3b8e51c0d4a7"
       }
+    },
+    {
+      "name": "a routine's run answered in full",
+      "body": {
+        "platform": "discord",
+        "platform_user_id": "100200300",
+        "ok": true,
+        "by_person": false,
+        "session_id": "ses_7c41d0a9e2f6",
+        "message_id": "msg_5d2a9c7e1b40",
+        "outcome_ref": "scheduled-message:0193a7c2-5d4e-7b10-9f3a-2c6d8e1f4a5b:3"
+      }
     }
   ],
   "refused": [
@@ -102,6 +114,16 @@
         "ok": true,
         "by_person": true,
         "message_id": "msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "an outcome_ref that is a number",
+      "body": {
+        "platform": "discord",
+        "platform_user_id": "100200300",
+        "ok": true,
+        "by_person": false,
+        "outcome_ref": 3
       }
     }
   ]

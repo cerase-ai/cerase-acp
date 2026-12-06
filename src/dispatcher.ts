@@ -470,6 +470,11 @@ export interface HandleMessageOptions {
    * replaces the generic one. Ignored when the failure has a copy of its own.
    */
   failureLabel?: string;
+  /**
+   * The `outcome_ref` of the inject that asked for this turn; the turn's
+   * report carries it, so the control-plane can tell which fire it answered.
+   */
+  outcomeRef?: string;
 }
 
 /** What a turn's prompt carries besides the person's words: see `preparePrompt`. */
@@ -941,6 +946,7 @@ export class Dispatcher {
         byPerson: person,
         ...(sessionId ? { sessionId } : {}),
         ...(finished.messageId ? { messageId: finished.messageId } : {}),
+        ...(options?.outcomeRef ? { outcomeRef: options.outcomeRef } : {}),
       });
     }
   }

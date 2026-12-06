@@ -30,7 +30,8 @@
 // completed: the caller (AcpInjector) gives up after 15 s, a turn routinely
 // takes longer, and a caller that saw a timeout would send the message again.
 // An `outcome_ref` names where the detached turn's outcome is reported once it
-// ends (see InternalServerOptions.reportOutcome). A scheduled turn that fails
+// ends (see InternalServerOptions.reportOutcome), and it also goes into the
+// report of the turn's end. A scheduled turn that fails
 // with a generic error is tried once more after `retryDelayMs`; `label` names
 // the scheduled message in the second-failure copy.
 // The heads-up and the turn run as a logged background task; failures show in
@@ -728,12 +729,13 @@ async function runInjectTurn(
       userId,
       text,
       undefined,
-      outcomeRef ? { byPerson, holdFailureCopy: true } : { byPerson },
+      outcomeRef ? { byPerson, holdFailureCopy: true, outcomeRef } : { byPerson },
     );
     if (outcomeRef && !result.ok && result.retryable === true) {
       await new Promise<void>((resolve) => setTimeout(resolve, opts.retryDelayMs ?? 120_000));
       result = await notes.submit(agentId, userId, text, undefined, {
         byPerson,
+        outcomeRef,
         ...(label ? { failureLabel: label } : {}),
       });
     }

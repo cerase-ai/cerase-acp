@@ -19,6 +19,7 @@ interface ReportBody {
   by_person?: boolean;
   session_id?: string;
   message_id?: string;
+  outcome_ref?: string;
 }
 
 interface ReportCase {
@@ -104,6 +105,7 @@ describe("postTurnEnded", () => {
         outcome = { ok: body.ok, byPerson: body.by_person as boolean };
         if (body.session_id !== undefined) outcome.sessionId = body.session_id;
         if (body.message_id !== undefined) outcome.messageId = body.message_id;
+        if (body.outcome_ref !== undefined) outcome.outcomeRef = body.outcome_ref;
       }
 
       const { fetchImpl, seen } = recordingFetch();
