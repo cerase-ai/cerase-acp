@@ -1131,9 +1131,10 @@ describe("internal-server /internal/inject reports the scheduled turn's outcome"
 });
 
 // A scheduled message's turn that fails for a reason worth another try runs
-// once more after a delay. The person hears about the failure only if the
-// second try fails too, and the notice then names the scheduled message.
-describe("internal-server /internal/inject retries a scheduled turn once", () => {
+// twice more, the second time after a longer delay. The person hears about the
+// failure only if the third try fails too, and the notice then names the
+// scheduled message.
+describe("internal-server /internal/inject retries a scheduled turn up to three times", () => {
   let server: InternalServer;
   let base: string;
   let reportOutcome: ReturnType<typeof vi.fn>;
@@ -1146,7 +1147,7 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
 
   const start = async (
     outcomes: FakeOutcome | FakeOutcome[],
-    extra: { retryDelayMs?: number; report?: ReturnType<typeof vi.fn> } = {},
+    extra: { retryDelayMs?: number; finalRetryDelayMs?: number; report?: ReturnType<typeof vi.fn> } = {},
   ) => {
     reportOutcome = extra.report ?? vi.fn(async () => {});
     const fake = makeFakeDispatcher(outcomes);
@@ -1156,6 +1157,7 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
       port: 0,
       host: "127.0.0.1",
       retryDelayMs: extra.retryDelayMs ?? 5,
+      finalRetryDelayMs: extra.finalRetryDelayMs ?? 5,
       reportOutcome,
     } as Parameters<typeof startInternalServer>[0]);
     base = `http://127.0.0.1:${server.port()}`;
@@ -1173,7 +1175,7 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
       body: JSON.stringify(body),
     });
 
-  it("tries a retryable failed turn once more, without holding the failure copy, and reports the second try's success", async () => {
+  it("tries a retryable failed turn again, holding the failure copy both times, and reports the second try's success", async () => {
     const calls = await start([{ ok: false, retryable: true, error: new Error(FIRST_ERROR) }, { ok: true }]);
 
     const resp = await post({
@@ -1190,7 +1192,7 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
     expect(calls.handled[0]).toEqual(["a1", "u1", "manda la rassegna"]);
     expect(calls.handled[1]).toEqual(calls.handled[0]);
     expect(calls.handledOptions[0]).toMatchObject({ holdFailureCopy: true });
-    expect(calls.handledOptions[1]).not.toHaveProperty("holdFailureCopy");
+    expect(calls.handledOptions[1]).toMatchObject({ holdFailureCopy: true });
     expect(calls.handledOptions[1]).toMatchObject({ failureLabel: LABEL });
 
     await vi.waitFor(() => expect(reportOutcome).toHaveBeenCalledTimes(1));
@@ -1232,7 +1234,101 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
     },
   );
 
-  it("reports only the second try's failure, with the copy naming the scheduled message", async () => {
+  specTest(
+    "ACP-TURN-064",
+    "tries a scheduled turn a third time after the final delay and reports only that try",
+    async (row) => {
+      const [ref] = row.quoted("when");
+      const finalRetryDelayMs = 80;
+      const thirdError = "opencode crashed a third time";
+      const calls = await start(
+        [
+          { ok: false, retryable: true, error: new Error(FIRST_ERROR) },
+          { ok: false, retryable: true, error: new Error(SECOND_ERROR) },
+          { ok: false, error: new Error(thirdError), notice: COPY },
+        ],
+        { finalRetryDelayMs },
+      );
+
+      const resp = await post({
+        agent_id: "a1",
+        user_id: "u1",
+        text: "manda la rassegna",
+        surface_in_chat: false,
+        outcome_ref: ref,
+        label: LABEL,
+      });
+      expect(resp.status).toBe(202);
+      await vi.waitFor(() => expect(calls.handled).toHaveLength(3), { timeout: 3000 });
+
+      const [firstTry, secondTry, thirdTry] = calls.handledOptions;
+      expect(firstTry?.holdFailureCopy).toBe(true);
+      expect(secondTry?.holdFailureCopy).toBe(true);
+      expect(thirdTry?.holdFailureCopy).not.toBe(true);
+      expect(firstTry?.failureLabel).toBeUndefined();
+      expect(secondTry?.failureLabel).toBe(LABEL);
+      expect(thirdTry?.failureLabel).toBe(LABEL);
+
+      const finalGap = calls.handledAt[2]! - calls.handledAt[1]!;
+      expect(finalGap).toBeGreaterThanOrEqual(finalRetryDelayMs - 5);
+
+      await vi.waitFor(() => expect(reportOutcome).toHaveBeenCalledTimes(1));
+      expect(reportOutcome).toHaveBeenCalledWith(ref, { ok: false, error: thirdError, notice: COPY });
+
+      const heldFirst = firstTry?.holdFailureCopy === true;
+      const heldSecond = secondTry?.holdFailureCopy === true;
+      const thirdUnheld = thirdTry?.holdFailureCopy !== true;
+      const laterLabelled = secondTry?.failureLabel === LABEL && thirdTry?.failureLabel === LABEL;
+      const firstUnlabelled = firstTry?.failureLabel === undefined;
+      const reported = reportOutcome.mock.calls[0]?.[1];
+      const reportedThirdOnly = reported?.ok === false && reported?.error === thirdError && reported?.notice === COPY;
+      const observed =
+        heldFirst &&
+        heldSecond &&
+        thirdUnheld &&
+        laterLabelled &&
+        firstUnlabelled &&
+        finalGap >= finalRetryDelayMs - 5 &&
+        reportedThirdOnly
+          ? `the third try starts no sooner than the final retry delay after the second, the second and third tries carry the label, only the third has no hold on its failure copy, and only the third try's failure is reported`
+          : `the tries held ${heldFirst}/${heldSecond}/${!thirdUnheld}, the second and third were labelled ${laterLabelled}, the first was unlabelled ${firstUnlabelled}, the final gap was ${finalGap}ms, and only the third failure was reported: ${reportedThirdOnly}`;
+      expect(observed).toBe(row.expect);
+    },
+  );
+
+  it("tries a scheduled turn a third time when both earlier tries fail retryably, and reports the third try's success", async () => {
+    const calls = await start(
+      [
+        { ok: false, retryable: true, error: new Error(FIRST_ERROR) },
+        { ok: false, retryable: true, error: new Error(SECOND_ERROR) },
+        { ok: true },
+      ],
+      { finalRetryDelayMs: 40 },
+    );
+
+    const resp = await post({
+      agent_id: "a1",
+      user_id: "u1",
+      text: "manda la rassegna",
+      surface_in_chat: false,
+      outcome_ref: REF,
+      label: LABEL,
+    });
+
+    expect(resp.status).toBe(202);
+    await vi.waitFor(() => expect(calls.handled).toHaveLength(3), { timeout: 3000 });
+    // Both earlier tries held their failure copy and the third succeeded, so
+    // no failure copy could have reached the person.
+    expect(calls.handledOptions[0]).toMatchObject({ holdFailureCopy: true });
+    expect(calls.handledOptions[1]).toMatchObject({ holdFailureCopy: true });
+    expect(calls.handledOptions[2]?.holdFailureCopy).not.toBe(true);
+
+    await vi.waitFor(() => expect(reportOutcome).toHaveBeenCalledTimes(1));
+    expect(reportOutcome).toHaveBeenCalledWith(REF, { ok: true });
+    expect(reportOutcome).not.toHaveBeenCalledWith(REF, expect.objectContaining({ ok: false }));
+  });
+
+  it("reports a non-retryable second failure as final, with the copy naming the scheduled message", async () => {
     const calls = await start([
       { ok: false, retryable: true, error: new Error(FIRST_ERROR) },
       { ok: false, error: new Error(SECOND_ERROR), notice: COPY },
@@ -1252,6 +1348,9 @@ describe("internal-server /internal/inject retries a scheduled turn once", () =>
     await vi.waitFor(() => expect(reportOutcome).toHaveBeenCalledTimes(1));
     expect(reportOutcome).toHaveBeenCalledWith(REF, { ok: false, error: SECOND_ERROR, notice: COPY });
     expect(reportOutcome).not.toHaveBeenCalledWith(REF, expect.objectContaining({ error: FIRST_ERROR }));
+    // A second failure that is not retryable ends the sequence: no third try.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(calls.handled).toHaveLength(2);
   });
 
   it("handles a failure that is not retryable once, and reports it once", async () => {

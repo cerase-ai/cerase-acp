@@ -32,8 +32,10 @@
 // An `outcome_ref` names where the detached turn's outcome is reported once it
 // ends (see InternalServerOptions.reportOutcome), and it also goes into the
 // report of the turn's end. A scheduled turn that fails
-// with a generic error is tried once more after `retryDelayMs`; `label` names
-// the scheduled message in the second-failure copy.
+// with a generic error is tried twice more: again after `retryDelayMs`, then
+// once more after `finalRetryDelayMs`. The last try waits ten minutes because
+// a provider fault that broke the first two tries lasted several minutes, so
+// it waits past it. `label` names the scheduled message in the failure copy.
 // The heads-up and the turn run as a logged background task; failures show in
 // the logs and the `inject` block of GET /internal/status.
 // When `system_message_only` is true it instead delivers `text` straight to
@@ -238,10 +240,15 @@ export interface InternalServerOptions {
    */
   reportOutcome?: (ref: string, outcome: InjectOutcome) => Promise<unknown>;
   /**
-   * How long a scheduled turn named by an `outcome_ref` waits before its one
-   * retry. Defaults to 120000 ms.
+   * How long a scheduled turn named by an `outcome_ref` waits before its
+   * second try. Defaults to 120000 ms.
    */
   retryDelayMs?: number;
+  /**
+   * How long a scheduled turn named by an `outcome_ref` waits after its second
+   * try before its last one. Defaults to 600000 ms.
+   */
+  finalRetryDelayMs?: number;
 }
 
 /**
@@ -722,8 +729,11 @@ async function runInjectTurn(
     // for it with the other notes, and they run as one turn; anything else
     // goes straight to the dispatcher, marked with who wrote it.
     // A scheduled turn whose outcome is reported holds a generic failure's
-    // copy back, because it gets one more try after the delay. Only the final
-    // try is reported, and only a second failure reaches the person.
+    // copy back, because it gets two more tries. The second try still holds
+    // the copy and carries the label; the last try does not hold it, so a
+    // failure there reaches the person. Only the last try is reported. The
+    // last try waits ten minutes because a provider fault that broke the
+    // first two tries lasted several minutes, so it waits past it.
     let result = await notes.submit(
       agentId,
       userId,
@@ -736,8 +746,17 @@ async function runInjectTurn(
       result = await notes.submit(agentId, userId, text, undefined, {
         byPerson,
         outcomeRef,
+        holdFailureCopy: true,
         ...(label ? { failureLabel: label } : {}),
       });
+      if (!result.ok && result.retryable === true) {
+        await new Promise<void>((resolve) => setTimeout(resolve, opts.finalRetryDelayMs ?? 600_000));
+        result = await notes.submit(agentId, userId, text, undefined, {
+          byPerson,
+          outcomeRef,
+          ...(label ? { failureLabel: label } : {}),
+        });
+      }
     }
     if (!result.ok) {
       logger.error({ err: result.error, agentId, userId }, "detached inject turn/delivery failed");

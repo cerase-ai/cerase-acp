@@ -135,7 +135,7 @@ describe("a scheduled turn's failure is held for one retry", () => {
   });
 
   it("names the scheduled message in the English second-failure copy", async () => {
-    const copy = 'I could not complete "Rassegna", even on a second try.';
+    const copy = 'I could not complete "Rassegna", even after trying again.';
     const { result, sent } = await failedTurn(new Error("opencode crashed"), {
       text: "hello, can you help me summarise the document?",
       options: { failureLabel: "Rassegna" },

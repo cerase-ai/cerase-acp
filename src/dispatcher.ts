@@ -358,16 +358,16 @@ export function pickNoCreditsMessage(text: string): string {
   return TURN_NO_CREDITS[detectLanguage(text)];
 }
 
-// A scheduled message's turn failed once, was held back so the person did not
-// hear about a transient error, and failed again on the retry. The copy names
-// the scheduled message, because by now the person may no longer remember
-// what they asked for.
+// A scheduled message's turn failed on every try: the first failure was held
+// back so the person did not hear about a transient error, and the tries that
+// followed failed too. The copy names the scheduled message, because by now the
+// person may no longer remember what they asked for.
 const TURN_RETRY_FAILED: Record<"it" | "en" | "es" | "fr" | "unknown", (label: string) => string> = {
   it: (label) => `Non sono riuscito a completare «${label}», nemmeno riprovando.`,
-  en: (label) => `I could not complete "${label}", even on a second try.`,
+  en: (label) => `I could not complete "${label}", even after trying again.`,
   es: (label) => `No he podido completar «${label}», ni siquiera al reintentarlo.`,
   fr: (label) => `Je n'ai pas pu terminer « ${label} », même en réessayant.`,
-  unknown: (label) => `I could not complete "${label}", even on a second try.`,
+  unknown: (label) => `I could not complete "${label}", even after trying again.`,
 };
 
 // Dedicated copy for a turn the watchdog ended at its CEILING: the child was

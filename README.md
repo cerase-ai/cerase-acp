@@ -699,6 +699,8 @@ object id must then be in exactly one of their `allowed_users`.
 | `CERASE_ACP_LOG_LEVEL` | `info` | pino level; `silent` mutes the logs. Logs go to stderr. |
 | `CERASE_ACP_INTERNAL_SECRET` | unset | The bearer the internal endpoints require. Unset: the internal server, including `/healthz`, does not start. |
 | `CERASE_ACP_INTERNAL_PORT` | `7476` | Port of the internal server. |
+| `CERASE_ACP_SCHEDULED_RETRY_MS` | `120000` | How long a scheduled turn waits before its second try. |
+| `CERASE_ACP_SCHEDULED_FINAL_RETRY_MS` | `600000` | How long a scheduled turn waits after its second try before its last one. |
 | `CERASE_INTERNAL_SECRET` | unset | The bearer the bridge presents to the control-plane when `agents.yaml` has no `internal_bearer`. It is not `CERASE_ACP_INTERNAL_SECRET`, which is the one the bridge demands. |
 | `CERASE_CONTROL_PLANE_URL` | `http://cerase-control-plane:8000` | Where the control-plane's internal API is. |
 | `WORKSPACE_CHAT_PORT` | `7475` | Port of the Workspace Chat webhook listener. |
