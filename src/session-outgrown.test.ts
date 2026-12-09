@@ -11,7 +11,7 @@
 // The fixture child plays the slot. FAKE_OUTGROWN_FILE lists the sessions it
 // refuses, with the error opencode 1.18.18 sends for that case.
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,16 @@ import { isBridgePrompt } from "./bridge-prompt.js";
 import type { BridgeConfig } from "./config.js";
 import { Dispatcher, pickErrorMessage } from "./dispatcher.js";
 import { startedOverNotice } from "./platform-notices.js";
-import { isCompactionOverflow, SessionManager, SessionOutgrownError, SessionRestartError } from "./session-manager.js";
+import {
+  isCompactionOverflow,
+  SessionManager,
+  type SessionManagerOptions,
+  SessionOutgrownError,
+  SessionRestartError,
+  SUMMARY_COMMAND,
+} from "./session-manager.js";
 import { fetchSessionSummary, type LastSummary, startedOverNote } from "./session-summary.js";
+import { specTest } from "./test-support/spec-rows.js";
 import { TurnMetaTracker } from "./turn-meta.js";
 
 const FAKE_CHILD = fileURLToPath(new URL("./__tests__/fake-acp-child.mjs", import.meta.url));
@@ -84,8 +92,8 @@ function config(env: string[] = []): BridgeConfig {
   };
 }
 
-function manager(env: string[] = []): SessionManager {
-  mgr = new SessionManager(config(env), undefined, { slotRestarted: async () => false });
+function manager(env: string[] = [], summaryState?: SessionManagerOptions["summaryState"]): SessionManager {
+  mgr = new SessionManager(config(env), undefined, { slotRestarted: async () => false, summaryState });
   return mgr;
 }
 
@@ -101,8 +109,12 @@ function outgrow(m: SessionManager): string {
  * A dispatcher on a real session manager, with what it was sent, how often it
  * read the summary, and how many turns the agent counted while it did.
  */
-function bridge(lastSummary?: () => Promise<LastSummary | undefined>, env: string[] = []) {
-  const m = manager(env);
+function bridge(
+  lastSummary?: () => Promise<LastSummary | undefined>,
+  env: string[] = [],
+  summaryState?: SessionManagerOptions["summaryState"],
+) {
+  const m = manager(env, summaryState);
   const sent: string[] = [];
   const inFlightWhileReading: number[] = [];
   const d = new Dispatcher({
@@ -302,6 +314,61 @@ describe("a message whose session outgrew its summary", () => {
     expect(reads()).toBe(0);
     expect(sent).toEqual([pickErrorMessage(MESSAGE)]);
   });
+});
+
+describe("a message whose summary could not be settled", () => {
+  specTest(
+    "ACP-TURN-066",
+    "is answered by a new session that starts from the last summary, and the next message costs no summary attempt",
+    async (row) => {
+      const promptLog = join(dir, "prompts.log");
+      // The first session keeps reading as stranded, before and after the
+      // summary the bridge asks for; the session that replaces it is settled.
+      let firstSessionId: string | undefined;
+      const summaryState: NonNullable<SessionManagerOptions["summaryState"]> = async (_agent, sessionId) => {
+        firstSessionId ??= sessionId;
+        return sessionId === firstSessionId ? { kind: "stranded", markerId: "c1" } : { kind: "settled" };
+      };
+      const { d, m, sent } = bridge(async () => SUMMARY, [`FAKE_PROMPT_LOG=${promptLog}`], summaryState);
+
+      const first = await d.handleMessage("doc-qa", "111", MESSAGE);
+      expect(first).toEqual({ ok: true });
+      // The person reads that the conversation started over, before the answer.
+      expect(sent[0]).toBe(startedOverNotice("it", true));
+      const firstAnswer = joined(sent.slice(1));
+      expect(firstAnswer).toContain(SUMMARY.text);
+      expect(firstAnswer).toContain(MESSAGE);
+      // The answer came from a session other than the one that was let go.
+      expect(firstSessionId).toBeDefined();
+      expect(m.currentSessionId("doc-qa", "111")).not.toBe(firstSessionId);
+
+      const beforeSecond = sent.length;
+      const second = await d.handleMessage("doc-qa", "111", "Ciao, mi aiuti con un'altra cosa?");
+      expect(second).toEqual({ ok: true });
+      const secondSent = sent.slice(beforeSecond);
+      expect(secondSent).not.toContain(startedOverNotice("it", true));
+      expect(secondSent).not.toContain(startedOverNotice("it", false));
+      expect(joined(secondSent)).toContain("Ciao, mi aiuti con un'altra cosa?");
+
+      // One summary for the whole exchange: the second message asked for none.
+      const prompts = readFileSync(promptLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as string);
+      const summaries = prompts.filter((prompt) => prompt === SUMMARY_COMMAND).length;
+      expect(summaries).toBe(1);
+
+      const noticeFirst = sent[0] === startedOverNotice("it", true);
+      const answeredFromSummary = firstAnswer.includes(SUMMARY.text) && firstAnswer.includes(MESSAGE);
+      const nextWithoutSummary = second.ok && summaries === 1 && !secondSent.includes(startedOverNotice("it", true));
+      const observed =
+        noticeFirst && answeredFromSummary && nextWithoutSummary
+          ? "the person reads the started-over notice, a new session that starts from the last summary answers the message, and the person's next message is answered without asking for a summary again"
+          : "the person does not read the notice, the new session does not answer from the summary, or the next message asks for a summary";
+      expect(observed).toBe(row.expect);
+    },
+  );
 });
 
 describe("what the new session is told", () => {

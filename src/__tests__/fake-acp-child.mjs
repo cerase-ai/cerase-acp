@@ -61,6 +61,15 @@
 //                              "ContextOverflowError" }.
 //   FAKE_OUTGROWN_ERROR_NAME — the errorName that refusal carries instead,
 //                              for a test of what is not matched.
+//   FAKE_REFUSE_PROMPT_MATCHING — a prompt whose text contains this
+//                              substring is refused with JSON-RPC -32603
+//                              "Internal error: the provider refused the
+//                              request" and data { service: "session",
+//                              errorName: "APIError" }: the same shape as
+//                              the outgrown refusal, but a message that is
+//                              not about compaction, so the bridge must not
+//                              read it as a session too large to summarise.
+//                              Every other prompt behaves as today.
 //   FAKE_EXIT_DELAY_MS      — on SIGTERM, wait this long before exiting: a
 //                              child that outlives the kill for a while, as a
 //                              `docker exec` child does while it tears down.
@@ -206,6 +215,7 @@ const ECHO_PROMPT = process.env.FAKE_ECHO_PROMPT === "1";
 const ECHO_BLOCKS = process.env.FAKE_ECHO_PROMPT === "blocks";
 const OUTGROWN_FILE = process.env.FAKE_OUTGROWN_FILE;
 const OUTGROWN_ERROR_NAME = process.env.FAKE_OUTGROWN_ERROR_NAME ?? "ContextOverflowError";
+const REFUSE_PROMPT_MATCHING = process.env.FAKE_REFUSE_PROMPT_MATCHING;
 
 /** Whether this session id is listed as too large to summarise. */
 function outgrown(sessionId) {
@@ -213,6 +223,16 @@ function outgrown(sessionId) {
   return readFileSync(OUTGROWN_FILE, "utf8")
     .split("\n")
     .some((line) => line.trim() === sessionId || line.trim() === "*");
+}
+
+/** Whether this prompt carries the text the fixture is told to refuse. */
+function refusesPrompt(prompt) {
+  return (
+    REFUSE_PROMPT_MATCHING !== undefined &&
+    REFUSE_PROMPT_MATCHING !== "" &&
+    Array.isArray(prompt) &&
+    prompt.some((block) => typeof block?.text === "string" && block.text.includes(REFUSE_PROMPT_MATCHING))
+  );
 }
 // Session resume. Off by default so every existing test keeps exercising the
 // cold-start path; the real slot answers true (measured against the running
@@ -686,6 +706,21 @@ rl.on("line", async (line) => {
     if (process.env.FAKE_PROMPT_LOG) {
       const blocks = msg.params?.prompt ?? [];
       appendFileSync(process.env.FAKE_PROMPT_LOG, `${JSON.stringify(blocks[blocks.length - 1]?.text ?? "")}\n`);
+    }
+    if (refusesPrompt(msg.params?.prompt)) {
+      // The same JSON-RPC shape as the outgrown refusal, with a different
+      // error name and words: a provider refusal that is not about the
+      // session being too large to summarise.
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32603,
+          message: "Internal error: the provider refused the request",
+          data: { service: "session", errorName: "APIError" },
+        },
+      });
+      return;
     }
     if (LOOP_STEPS > 0) {
       takeForLoop(sessionId, msg);

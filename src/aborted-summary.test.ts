@@ -20,6 +20,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as acp from "@agentclientprotocol/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { untilChild, useBridgeClock } from "./__tests__/fake-clock.js";
 import type { BridgeConfig } from "./config.js";
@@ -151,7 +152,10 @@ describe("a person's message after a summary left unfinished", () => {
   // What the slot answers, one reading after the other; the last one repeats.
   let readings: SummaryState[];
   let reads: number;
-  const summaryState = async () => {
+  // The sessions the slot was read for, in the order they were first read.
+  let sessionIds: string[];
+  const summaryState = async (_agent: unknown, sessionId: string) => {
+    if (!sessionIds.includes(sessionId)) sessionIds.push(sessionId);
     const state = readings[Math.min(reads, readings.length - 1)] ?? { kind: "settled" };
     reads += 1;
     return state;
@@ -169,6 +173,7 @@ describe("a person's message after a summary left unfinished", () => {
     log = join(dir, "prompts.log");
     readings = [];
     reads = 0;
+    sessionIds = [];
   });
 
   afterEach(async () => {
@@ -260,10 +265,55 @@ describe("a person's message after a summary left unfinished", () => {
 
       const messageNotSent = sent().every((line) => line !== "ok");
       const failedWithItsNotice = failure instanceof SummaryNotSettledError;
+      const firstSession = sessionIds[0];
+      expect(firstSession).toBeDefined();
+      // The session is let go: the pair holds no session any more.
+      expect(m.currentSessionId("doc-qa", "111")).toBeUndefined();
+
+      // The next message starts a new session, and is not made to summarise
+      // again.
+      readings = [{ kind: "settled" }];
+      await m.prompt("doc-qa", "111", "di nuovo", undefined, { opensTurn: true });
+      expect(m.currentSessionId("doc-qa", "111")).toBeDefined();
+      expect(m.currentSessionId("doc-qa", "111")).not.toBe(firstSession);
+      expect(sent()).toEqual([SUMMARY_COMMAND, "di nuovo"]);
+
+      const letGo = firstSession !== undefined && m.currentSessionId("doc-qa", "111") !== firstSession;
       const observed =
-        messageNotSent && failedWithItsNotice
-          ? "the message is not sent and the turn fails with its notice"
-          : "the message is sent or the turn does not fail with its notice";
+        messageNotSent && letGo && failedWithItsNotice
+          ? "the message is not sent to that session, the session is let go, and the turn fails with SummaryNotSettledError"
+          : "the message is sent, the session is kept, or the turn fails with another error";
+      expect(observed).toBe(row.expect);
+    },
+  );
+
+  specTest(
+    "ACP-TURN-065",
+    "lets the session go when the summary it asks for is refused for a reason other than being too large",
+    async (row) => {
+      readings = [{ kind: "stranded", markerId: "c1" }];
+      m = new SessionManager(config([`FAKE_PROMPT_LOG=${log}`, "FAKE_REFUSE_PROMPT_MATCHING=compact"]), undefined, {
+        summaryState,
+      });
+      const turn = m.prompt("doc-qa", "111", "ok", undefined, { opensTurn: true });
+      const failure = await turn.catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SummaryNotSettledError);
+      const refused = (failure as SummaryNotSettledError).cause;
+      expect(refused).toBeInstanceOf(acp.RequestError);
+      expect((refused as acp.RequestError).message).toContain("the provider refused the request");
+      // The message is never sent to the session that was refused.
+      expect(sent()).toEqual([SUMMARY_COMMAND]);
+      expect(sent()).not.toContain("ok");
+      // The session is let go, so the next prompt does not find it again.
+      expect(m.currentSessionId("doc-qa", "111")).toBeUndefined();
+
+      const messageNotSent = sent().every((line) => line !== "ok");
+      const letGo = m.currentSessionId("doc-qa", "111") === undefined;
+      const carryingTheRefusal = refused instanceof acp.RequestError;
+      const observed =
+        messageNotSent && letGo && carryingTheRefusal
+          ? "the message is not sent to that session, the session is let go, and the turn fails with SummaryNotSettledError carrying the refusal"
+          : "the message is sent, the session is kept, or the turn fails without carrying the refusal";
       expect(observed).toBe(row.expect);
     },
   );

@@ -196,11 +196,22 @@ export interface SessionManagerOptions {
  */
 export const SUMMARY_COMMAND = "/compact";
 
-/** The session still held an unfinished summary after the bridge had it summarise again. */
+/**
+ * The session held an unfinished summary after the bridge had it summarise
+ * again, or the summary the bridge asked for failed. Either way the session
+ * manager has already let the session go: the message was not sent to it, and
+ * the next prompt for the pair starts a new session instead of resuming this
+ * one.
+ */
 export class SummaryNotSettledError extends Error {
-  constructor(readonly sessionId: string) {
+  constructor(
+    readonly sessionId: string,
+    readonly cause: unknown = undefined,
+  ) {
     super(
-      `session ${sessionId} still holds an unfinished summary after it was asked to summarise again — the message was not sent, so it is not answered under a summary`,
+      cause === undefined
+        ? `session ${sessionId} still held an unfinished summary after it was asked to summarise again — the session was let go, and the message was not sent to it`
+        : `the summary that session ${sessionId} was asked for failed (${cause instanceof Error ? cause.message : String(cause)}) — the session was let go, and the message was not sent to it`,
     );
     this.name = "SummaryNotSettledError";
   }
@@ -423,9 +434,10 @@ interface SessionEntry {
    */
   closedByBridge: boolean;
   /**
-   * Set when the session grew past what the runtime can summarise. Its id is
-   * never kept for a resume, and a turn still queued on it is sent again to
-   * the session that replaces it.
+   * Set when the session was let go: it grew past what the runtime can
+   * summarise, or a summary left unfinished in it failed again when the bridge
+   * asked for it. Its id is never kept for a resume, and a turn still queued on
+   * it is sent again to the session that replaces it.
    */
   outgrown: boolean;
   /**
@@ -585,6 +597,11 @@ export class SessionManager {
    *
    * The read and the wait run in the session's queue, after the turns ahead of
    * this one; the summary is a prompt of its own, queued behind them too.
+   *
+   * When that summary fails for any reason other than a restart, a stop, or a
+   * session the runtime refused as too large, or the session still reads as
+   * stranded or writing afterwards, the session is let go and
+   * SummaryNotSettledError is thrown, so the message is not sent to it.
    */
   private async settleSummary(agent: AgentConfig, userId: string, entry: SessionEntry, options: PromptOptions) {
     const read = this.summaryStateFor(agent);
@@ -639,19 +656,44 @@ export class SessionManager {
       "the session holds a summary left unfinished — it summarises again before the message",
     );
     let summary = "";
-    await this.prompt(
-      agent.id,
-      userId,
-      SUMMARY_COMMAND,
-      (update) => {
-        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
-          summary += update.content.text;
-        }
-      },
-      { onCompaction: options.onCompaction, writesSummary: true },
-    );
+    try {
+      await this.prompt(
+        agent.id,
+        userId,
+        SUMMARY_COMMAND,
+        (update) => {
+          if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+            summary += update.content.text;
+          }
+        },
+        { onCompaction: options.onCompaction, writesSummary: true },
+      );
+    } catch (err) {
+      // A restart is retried by the dispatcher, a stop keeps the turn, and an
+      // outgrown session was already let go: each passes through unchanged.
+      if (
+        err instanceof SessionRestartError ||
+        err instanceof BridgeStoppingError ||
+        err instanceof SessionOutgrownError
+      ) {
+        throw err;
+      }
+      logger.warn(
+        { err, agentId: agent.id, userId, sessionId: entry.sessionId },
+        "the summary the session was asked for failed — the session is let go, and the message is not sent to it",
+      );
+      this.letGo(entry, "the session was let go because the summary it was asked for failed");
+      throw new SummaryNotSettledError(entry.sessionId, err);
+    }
     const after = await entry.queue.enqueue(readSafely);
-    if (after?.kind === "stranded" || after?.kind === "writing") throw new SummaryNotSettledError(entry.sessionId);
+    if (after?.kind === "stranded" || after?.kind === "writing") {
+      logger.warn(
+        { agentId: agent.id, userId, sessionId: entry.sessionId, kind: after.kind },
+        "the session still held an unfinished summary after it was asked to summarise again — the session is let go, and the message is not sent to it",
+      );
+      this.letGo(entry, "the session was let go because its summary could not be settled");
+      throw new SummaryNotSettledError(entry.sessionId);
+    }
     if (summary.trim() !== "") {
       try {
         options.onSummary?.(summary);
@@ -1415,7 +1457,7 @@ export class SessionManager {
           // and resuming it after a restart brings the refusal back with it.
           // So it is let go here, and its id with it.
           if (isCompactionOverflow(err)) {
-            this.letGo(entry!);
+            this.letGo(entry!, "the session was let go because it outgrew its summary");
             logger.warn(
               { agentId: agent.id, userId, sessionId: entry!.sessionId, chunksReceived },
               "the session is too large to summarise — let go, the next prompt starts a new one",
@@ -1877,17 +1919,19 @@ export class SessionManager {
   }
 
   /**
-   * Let go of a session the runtime can no longer summarise: end its child and
-   * forget its id, so the next prompt for the pair starts a new session rather
-   * than loading this one. Loading it is what the console's restart and every
-   * slot restart would otherwise do, and each brought the same refusal back.
+   * Let go of a session the runtime can no longer summarise, or whose summary
+   * could not be settled: end its child and forget its id, so the next prompt
+   * for the pair starts a new session rather than loading this one. Loading it
+   * is what the console's restart and every slot restart would otherwise do,
+   * and each brought the same refusal back. `why` is what a turn queued behind
+   * this one is told when it is refused.
    */
-  private letGo(entry: SessionEntry): void {
+  private letGo(entry: SessionEntry, why: string): void {
     const key = sessionKey(entry.agentId, entry.userId);
     entry.outgrown = true;
     entry.closedByBridge = true;
     // A turn queued behind this one goes to the session that replaces it.
-    this.flushQueue(entry, "the session was let go because it outgrew its summary");
+    this.flushQueue(entry, why);
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
     if (this.entries.get(key) === entry) this.entries.delete(key);
     this.resumableSessions.forget(key, entry.sessionId);

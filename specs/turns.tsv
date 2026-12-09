@@ -21,7 +21,7 @@ ACP-TURN-019	a session writes its summary and stays silent past 15 minutes	the t
 ACP-TURN-020	a session's newest summary marker was aborted or killed with its slot and no answer followed	the session is read as stranded	src/opencode-rest.ts	
 ACP-TURN-021	a person's message arrives for a session holding a stranded summary marker	the session summarises under a marker of its own first, then the message is sent and answered	src/session-manager.ts	
 ACP-TURN-022	a person's message arrives while the slot's server is writing a summary	the bridge says it waits and sends the message once the summary is written, without summarising again	src/session-manager.ts	
-ACP-TURN-023	a person's message arrives and the summary is still unfinished after it was asked again	the message is not sent and the turn fails with its notice	src/session-manager.ts	
+ACP-TURN-023	a person's message arrives and the summary is still unfinished after it was asked again	the message is not sent to that session, the session is let go, and the turn fails with SummaryNotSettledError	src/session-manager.ts	
 ACP-TURN-024	a voice message whose only text is "[Uploaded files: uploads/2026-10-10/voice-message.ogg]"	the block of uploaded files is not read as the person's words and the language is "unknown"	src/turn-meta.ts	
 ACP-TURN-025	the voice message arrives after an Italian turn of the same conversation	the turn is tagged "lang=it", the conversation's previous language	src/turn-meta.ts	
 ACP-TURN-026	a voice message arrives as the first turn after a bridge restart, with "it" as the organisation's language	the turn is tagged "lang=it", the organisation's	src/turn-meta.ts	

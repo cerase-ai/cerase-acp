@@ -50,6 +50,7 @@ import {
   SessionOutgrownError,
   SessionRestartError,
   type SessionUpdateHandler,
+  SummaryNotSettledError,
   TurnWatchdogError,
 } from "./session-manager.js";
 import { type LastSummary, startedOverNote } from "./session-summary.js";
@@ -1225,9 +1226,10 @@ export class Dispatcher {
       if (update.sessionUpdate === "tool_call") acted = true;
       if (reply.push(update)) produced = true;
     };
-    // A try that ended without its answer, cut off by a restart or refused by
-    // a session that outgrew its summary. What it already sent stays sent;
-    // what it held back is dropped, because the next try answers in full.
+    // A try that ended without its answer, cut off by a restart, refused by a
+    // session that outgrew its summary, or cut off by a summary that could not
+    // be settled. What it already sent stays sent; what it held back is
+    // dropped, because the next try answers in full.
     const cut = async () => {
       // What this try answered stays the turn's answer if the next one does not
       // answer at all.
@@ -1251,18 +1253,21 @@ export class Dispatcher {
             : { opensTurn: true, onCompaction, onSummary },
         );
       } catch (err) {
-        if (!(err instanceof SessionOutgrownError)) throw err;
-        // The session grew past what the runtime can summarise, and the
-        // session manager has let it go. The message is sent once more, to a
-        // new session that starts from the last summary, after the person is
-        // told. Any failure of that try is the turn's failure: it is never
-        // sent a third time. Until it is queued again the turn is in no
-        // queue, so the agent counts it here, as it does a held turn.
+        if (!(err instanceof SessionOutgrownError) && !(err instanceof SummaryNotSettledError)) throw err;
+        // The session grew past what the runtime can summarise, or its summary
+        // could not be settled, and the session manager has let it go. The
+        // message is sent once more, to a new session that starts from the last
+        // summary, after the person is told. Any failure of that try is the
+        // turn's failure: it is never sent a third time. Until it is queued
+        // again the turn is in no queue, so the agent counts it here, as it
+        // does a held turn.
+        const reason =
+          err instanceof SummaryNotSettledError ? "could not settle its summary again" : "outgrew its summary";
         const waiting = this.deps.sessionManager.holdTurn(agentId);
         let note: string;
         try {
           await cut();
-          const fresh = await this.startOver(agentId, userId, send, text);
+          const fresh = await this.startOver(agentId, userId, send, text, reason);
           startedOver = fresh.delivery;
           note = fresh.note;
           // That session is gone, and its answer with it.
@@ -1576,13 +1581,15 @@ export class Dispatcher {
    * Tell the person their conversation is starting over, and build what the
    * new session is told ahead of their message: the assistant's last summary,
    * or that there is none. A summary that cannot be read is logged and the
-   * conversation starts over without it.
+   * conversation starts over without it. `reason` says what ended the old
+   * session, so the log names it.
    */
   private async startOver(
     agentId: string,
     userId: string,
     send: SendTarget,
     text: string,
+    reason: string,
   ): Promise<{ note: string; delivery: DeliveryResult }> {
     let summary: LastSummary | undefined;
     if (this.deps.lastSummary) {
@@ -1594,7 +1601,7 @@ export class Dispatcher {
     }
     logger.warn(
       { agentId, userId, fromSummary: summary !== undefined },
-      "the conversation outgrew its summary — sending the message again to a new session",
+      `the conversation ${reason} — sending the message again to a new session`,
     );
     const delivery = await this.safeSend(
       send,
