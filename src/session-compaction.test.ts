@@ -138,7 +138,7 @@ describe("a turn whose session is summarising its history", () => {
     expect(compacting).toEqual([]);
   });
 
-  it("counts silence again once the slot no longer finds a summary under way", async () => {
+  it("counts silence again from the end of the summary once the slot no longer finds one under way", async () => {
     writing = { messageId: "msg_summary", summary: true };
     m = new SessionManager(config(["FAKE_HANG_PROMPT=1"]), undefined, { openCallProbe: probe });
     const mm = m;
@@ -149,10 +149,16 @@ describe("a turn whose session is summarising its history", () => {
     await vi.advanceTimersByTimeAsync(SILENCE_MS + 60_000);
     expect(turn.state.settled).toBe(false);
 
-    // The summary ended and nothing followed it: the child is silent now for
-    // no reason the slot can name.
+    // The summary ended and nothing followed it. The silence that ends the
+    // turn starts now, not at the update before the summary.
     writing = null;
     await vi.advanceTimersByTimeAsync(30_000);
+    expect(turn.state.settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(SILENCE_MS - 20_000 - 30_000);
+    expect(turn.state.settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(40_000);
     await turn.done;
     expect(turn.state.error).toMatchObject({ name: "TurnWatchdogError", reason: "silent", ms: SILENCE_MS });
     expect(compacting).toEqual([true, false]);
@@ -235,6 +241,52 @@ describe("a turn whose session is summarising its history", () => {
       const endedAsSilent = error?.name === "TurnWatchdogError" && error?.reason === "silent";
       const onlyAtSummaryLimit = endedAsSilent && error?.ms === COMPACTION_SILENCE_MS;
       const observed = `the turn is ${endedAsSilent ? "ended by the watchdog as" : "not ended by the watchdog as"} ${error?.reason ?? "unknown"}${onlyAtSummaryLimit ? " only after 15 minutes" : ""}`;
+      expect(observed).toBe(row.expect);
+    },
+  );
+
+  specTest(
+    "ACP-TURN-067",
+    "keeps a turn whose summary ends before the answer's model call opens, and its answer reaches the person",
+    async (row) => {
+      const release = join(dir, "answered");
+      writing = { messageId: "msg_summary", summary: true };
+      m = new SessionManager(
+        config([`FAKE_SILENT_UNTIL_FILE=${release}`, "FAKE_MESSAGE_ID=msg_reply", "FAKE_REPLY=ecco"]),
+        undefined,
+        { openCallProbe: probe, endpointResolver: () => null },
+      );
+      const mm = m;
+      const texts: string[] = [];
+      const onUpdate: SessionUpdateHandler = (u) => {
+        if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") texts.push(u.content.text);
+      };
+      const turn = watch(mm.prompt("doc-qa", "111", "ciao", onUpdate));
+      await untilChild(() => expect(mm.activeSessionCount()).toBe(1));
+
+      // A long summary: nine and a half minutes, under the summary limit.
+      await vi.advanceTimersByTimeAsync(9 * 60_000 + 30_000);
+      expect(turn.state.settled).toBe(false);
+
+      // The summary ends before the answer's model call opens. The probe says
+      // so within the minute, and the silence that follows starts there.
+      writing = null;
+      const askedBefore = asked.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(asked.length).toBeGreaterThan(askedBefore);
+      expect(turn.state.settled).toBe(false);
+
+      writeFileSync(release, "");
+      await turn.done;
+      expect(turn.state.value).toMatchObject({ stopReason: "end_turn" });
+      expect(texts.join("")).toContain("ecco");
+
+      const value = turn.state.value as { stopReason?: string } | undefined;
+      const error = turn.state.error as { name?: string; reason?: string } | undefined;
+      const answered = value?.stopReason === "end_turn" && texts.join("").includes("ecco");
+      const observed = answered
+        ? "the answer after the summary reaches the person"
+        : `the turn is ended by the watchdog as ${error?.reason ?? "unknown"}`;
       expect(observed).toBe(row.expect);
     },
   );

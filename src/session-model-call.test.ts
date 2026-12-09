@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { untilChild, useBridgeClock } from "./__tests__/fake-clock.js";
 import type { AgentConfig, BridgeConfig } from "./config.js";
 import { SessionManager, type SessionUpdateHandler } from "./session-manager.js";
+import { specTest } from "./test-support/spec-rows.js";
 
 const FAKE_CHILD = fileURLToPath(new URL("./__tests__/fake-acp-child.mjs", import.meta.url));
 const SILENCE_MS = 180_000;
@@ -183,4 +184,50 @@ describe("a turn whose model call is still open", () => {
     await turn.done;
     expect(turn.state.error).toMatchObject({ name: "TurnWatchdogError", reason: "silent", ms: 420_000 });
   });
+
+  specTest(
+    "ACP-TURN-068",
+    "keeps a turn whose open model call ends before the next call opens, and its answer reaches the person",
+    async (row) => {
+      const release = join(dir, "answered");
+      open = () => ({ messageId: "msg_reply", summary: false });
+      m = new SessionManager(
+        config([`FAKE_SILENT_UNTIL_FILE=${release}`, "FAKE_MESSAGE_ID=msg_reply", "FAKE_REPLY=ecco"]),
+        undefined,
+        { openCallProbe: probe, endpointResolver: () => null },
+      );
+      const mm = m;
+      const texts: string[] = [];
+      const onUpdate: SessionUpdateHandler = (u) => {
+        if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") texts.push(u.content.text);
+      };
+      const turn = watch(mm.prompt("doc-qa", "111", "ciao", onUpdate));
+      await untilChild(() => expect(mm.activeSessionCount()).toBe(1));
+
+      // Ten minutes under the model-call limit, with no update from the child.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(turn.state.settled).toBe(false);
+
+      // The model call ends before the next one opens. The silence that ends
+      // the turn starts now, not at the update before the call.
+      open = () => null;
+      const askedBefore = asked.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(asked.length).toBeGreaterThan(askedBefore);
+      expect(turn.state.settled).toBe(false);
+
+      writeFileSync(release, "");
+      await turn.done;
+      expect(turn.state.value).toMatchObject({ stopReason: "end_turn" });
+      expect(texts.join("")).toContain("ecco");
+
+      const value = turn.state.value as { stopReason?: string } | undefined;
+      const error = turn.state.error as { name?: string; reason?: string } | undefined;
+      const answered = value?.stopReason === "end_turn" && texts.join("").includes("ecco");
+      const observed = answered
+        ? "the answer after the model call reaches the person"
+        : `the turn is ended by the watchdog as ${error?.reason ?? "unknown"}`;
+      expect(observed).toBe(row.expect);
+    },
+  );
 });

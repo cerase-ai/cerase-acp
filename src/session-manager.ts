@@ -1231,6 +1231,11 @@ export class SessionManager {
       // The counters feed the `[turn_telemetry]` line, which operators
       // grep to measure the race in production.
       let lastUpdateAt = Date.now();
+      // The silence the watchdog measures, which restarts when a summary or an
+      // open call the slot named comes to an end and the child falls quiet
+      // again. `lastUpdateAt` stays the last update seen, so an answer cannot
+      // be older than one that arrived while its ask was out.
+      let quietSince = Date.now();
       let chunksReceived = 0;
       let textChunks = 0;
       let thoughtChunks = 0;
@@ -1290,12 +1295,19 @@ export class SessionManager {
             // An update that arrived while the ask was out is newer than its answer.
             if (promptOver || lastUpdateAt > sentAt) return;
             answeredAskAt = sentAt;
+            const before = compaction ?? modelCall;
+            const next = call ? { messageId: call.messageId } : undefined;
+            // The call the slot last found open is over or another one has
+            // taken its place: the child is silent again from now, not from
+            // the update that came before that call.
+            if (before && (!next || next.messageId !== before.messageId)) quietSince = Date.now();
             compactionIs(call?.summary ? { messageId: call.messageId } : undefined);
             modelCall = call && !call.summary ? { messageId: call.messageId } : undefined;
           });
       };
       entry!.onUpdate = (update) => {
         lastUpdateAt = Date.now();
+        quietSince = lastUpdateAt;
         // The child spoke, so a later silence needs a fresh answer about the
         // model call: the update may be the first token of that call.
         modelCall = undefined;
@@ -1348,7 +1360,8 @@ export class SessionManager {
         // holds an answer open it is turnModelWaitMs. Otherwise it is ended at
         // the silence limit, on an answer asked after that limit was reached:
         // a call that started since the previous ask would be cut by an older
-        // one.
+        // one. When a summary or an open call comes to an end, the silence
+        // starts over from that moment rather than from before the call.
         let watchdogId: NodeJS.Timeout | undefined;
         const watchdog = new Promise<never>((_, reject) => {
           const startedAt = Date.now();
@@ -1356,7 +1369,7 @@ export class SessionManager {
             () => {
               const now = Date.now();
               const ranFor = now - startedAt;
-              const silentFor = now - lastUpdateAt;
+              const silentFor = now - quietSince;
               let silenceMs = this.turnSilenceMs;
               // The ceiling is checked FIRST: a turn that hits both is a turn
               // that ran too long, and saying "the child produced nothing" about
@@ -1372,7 +1385,7 @@ export class SessionManager {
                   silenceMs = Math.max(this.turnSilenceMs, this.turnModelWaitMs);
                   if (silentFor >= silenceMs) reason = "silent";
                 } else if (silentFor >= this.turnSilenceMs) {
-                  if (!askOpenCall || answeredAskAt >= lastUpdateAt + this.turnSilenceMs) reason = "silent";
+                  if (!askOpenCall || answeredAskAt >= quietSince + this.turnSilenceMs) reason = "silent";
                   else if (!asking) ask();
                   else if (now - askedAt >= COMPACTION_PROBE_TIMEOUT_MS) reason = "silent";
                 }
