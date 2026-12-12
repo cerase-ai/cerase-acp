@@ -11,6 +11,7 @@ shape; a selected area's rows are matched against the ledger written by
 ``spec_rows.py``. A row is green only when a test executed it, passed, and read
 the row's current text. Unselected areas are left out of the verdict, and a
 ledger ID that no area declares is reported rather than silently ignored.
+``specs/UNTESTED.tsv`` is read only to refuse an id it shares with an area file.
 
 The verdict is TAP on stdout and one JSON summary line at the end. Structural
 faults print to stderr and exit 2 without producing TAP. Green exits 0 and any
@@ -303,6 +304,22 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     declared[spec_id] = path
         rows_by_area[path] = area_rows
+
+    untested: dict[str, str] = {}
+    untested_path = root / "specs" / "UNTESTED.tsv"
+    if untested_path.is_file():
+        _, untested_rows = _read_tsv(untested_path)
+        for row in untested_rows:
+            spec_id = row.get("id", "")
+            if not spec_id:
+                continue
+            earlier = declared.get(spec_id) or untested.get(spec_id)
+            if earlier:
+                errors.append(
+                    f"duplicate spec ID {spec_id} in {earlier} and specs/UNTESTED.tsv"
+                )
+            else:
+                untested[spec_id] = "specs/UNTESTED.tsv"
 
     entries = _read_ledger(ledger_path, errors)
 

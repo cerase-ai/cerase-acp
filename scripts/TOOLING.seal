@@ -1,4 +1,4 @@
 # The digest of scripts/TOOLING.sha256 as cerase-core wrote it — DO NOT EDIT either file here.
 # Re-sync from cerase-core:  ./scripts/sync-tooling.sh
 # CI checks both in one command, so a pin line deleted or rewritten here fails it.
-6dc7f5be5be064948462a96943a1a1a7b070afe562e8cafe686b895a4dc75ab2  scripts/TOOLING.sha256
+cf82937b7bfd432e148b8c27644abe9849a10fed52d15b9a0a4e981fed0fcc0e  scripts/TOOLING.sha256
