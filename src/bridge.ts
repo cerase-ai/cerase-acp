@@ -701,6 +701,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
         return result;
       },
       () => !noSharedServer && channelCanCarry(agentId, adapter),
+      () => noSharedServer,
     );
   };
 

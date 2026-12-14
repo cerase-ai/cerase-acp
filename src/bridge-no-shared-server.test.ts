@@ -23,6 +23,17 @@ import type { ChatAdapter, DeliveryResult } from "./chat-adapter.js";
 import { loadConfig } from "./config.js";
 import type { PlatformNotice } from "./platform-notice.js";
 
+const logs = vi.hoisted(() => [] as { name: string; level: string; fields: Record<string, unknown>; msg: string }[]);
+vi.mock("./logger.js", () => ({
+  makeLogger: (name: string) => {
+    const at =
+      (level: string) =>
+      (fields: Record<string, unknown> = {}, msg = "") =>
+        logs.push({ name, level, fields, msg });
+    return { debug: at("debug"), info: at("info"), warn: at("warn"), error: at("error"), fatal: at("fatal") };
+  },
+}));
+
 const FAKE_CHILD = fileURLToPath(new URL("./__tests__/fake-acp-child.mjs", import.meta.url));
 const SECRET = "no-shared-server-secret";
 const AGENT = "nora";
@@ -46,6 +57,7 @@ beforeEach(() => {
   vi.stubEnv("CERASE_ACP_INTERNAL_SECRET", SECRET);
   vi.stubEnv("CERASE_ACP_INTERNAL_PORT", "0");
   vi.stubEnv("CERASE_ACP_KEPT_REPLY_POLL_MS", "50");
+  logs.length = 0;
 });
 
 afterEach(async () => {
@@ -374,6 +386,51 @@ describe("a person whose DMs Discord refuses with 50278", { timeout: 40_000 }, (
       },
       { timeout: 8000, interval: 50 },
     );
+  });
+
+  it("does not say the channel went again when Discord keeps refusing DMs with 50278, and says the refusal once", async () => {
+    vi.stubEnv("CERASE_ACP_NO_SERVER_RETRY_MS", "100");
+    const channel = channelRefusing(REFUSED_USER);
+    const booted = await boot({ channel });
+
+    await inject(REFUSED_USER);
+    await turnEnded();
+
+    await vi.waitFor(
+      () => {
+        expect(channel.attempts.filter((a) => a.userId === REFUSED_USER).length).toBeGreaterThanOrEqual(3);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
+
+    // The repeated refusal is not a channel going again.
+    const wentAgain = logs.filter(
+      (line) =>
+        line.level === "warn" &&
+        line.fields.userId === REFUSED_USER &&
+        line.msg === "the channel went again while a kept reply was sent — kept for the next time",
+    );
+    expect(wentAgain).toHaveLength(0);
+
+    const refusal = logs.filter(
+      (line) =>
+        line.level === "warn" &&
+        line.fields.userId === REFUSED_USER &&
+        line.msg ===
+          "Discord refuses DMs to this person: the bot shares no server with them — replies are kept until it does",
+    );
+    expect(refusal).toHaveLength(1);
+
+    // Still kept until the bot shares a server with the person again.
+    expect(channel.delivered).toEqual([]);
+    expect(await injects()).toMatchObject({ succeeded: 1, failed: 0 });
+
+    channel.refusing.delete(REFUSED_USER);
+    booted.reachable();
+    await vi.waitFor(() => expect(channel.delivered).toEqual([{ userId: REFUSED_USER, chunk: REPLY }]), {
+      timeout: 10_000,
+      interval: 25,
+    });
   });
 
   it("does not stop or report another person of the same agent", async () => {

@@ -92,9 +92,12 @@ export class KeptReplies {
    * bridge that dies between the two has lost it, and one that took it after
    * could die having sent it and leave it for the next bridge to send again.
    * When the send fails because the channel went again, the message goes back
-   * first in line and the delivery stops. When it fails with the channel up,
-   * the channel refused that message, and it is dropped rather than tried
-   * again at every chance.
+   * first in line and the delivery stops, with a warning. When it fails
+   * because `held` says the person cannot be reached now and the refusal is
+   * already reported elsewhere, the message also goes back first in line and
+   * the delivery stops, but without the warning. When it fails with the
+   * channel up and the person not held, the channel refused that message, and
+   * it is dropped rather than tried again at every chance.
    *
    * A second delivery for the same person waits for the one running.
    */
@@ -103,10 +106,11 @@ export class KeptReplies {
     userId: string,
     send: (text: string) => Promise<DeliveryResult>,
     canCarry: () => boolean,
+    held?: () => boolean,
   ): Promise<number> {
     const k = key(agentId, userId);
     const before = this.running.get(k) ?? Promise.resolve(0);
-    const run = before.catch(() => 0).then(() => this.deliverNow(agentId, userId, send, canCarry));
+    const run = before.catch(() => 0).then(() => this.deliverNow(agentId, userId, send, canCarry, held));
     this.running.set(k, run);
     const done = () => {
       if (this.running.get(k) === run) this.running.delete(k);
@@ -120,6 +124,7 @@ export class KeptReplies {
     userId: string,
     send: (text: string) => Promise<DeliveryResult>,
     canCarry: () => boolean,
+    held?: () => boolean,
   ): Promise<number> {
     let sent = 0;
     for (;;) {
@@ -142,14 +147,17 @@ export class KeptReplies {
         );
         continue;
       }
-      if (!canCarry()) {
+      const isHeld = held?.() ?? false;
+      if (isHeld || !canCarry()) {
         const next = this.replies.findIndex((r) => r.agentId === agentId && r.userId === userId);
         this.replies.splice(next < 0 ? this.replies.length : next, 0, reply);
         this.write();
-        logger.warn(
-          { agentId, userId, err: result.error },
-          "the channel went again while a kept reply was sent — kept for the next time",
-        );
+        if (!isHeld) {
+          logger.warn(
+            { agentId, userId, err: result.error },
+            "the channel went again while a kept reply was sent — kept for the next time",
+          );
+        }
         return sent;
       }
       logger.error(
