@@ -200,6 +200,13 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             return _fail([f"{args.decisions}: decisions file not found under {root}"])
 
+    # The decisions that head a line, read in one pass, so each row's decision is
+    # a set lookup rather than a scan of the whole file. A decision heads a line
+    # when the line starts with "## ", the decision and a colon.
+    decision_headings = set(
+        re.findall(r"^## (DEC-[0-9]+):", decisions_text, re.MULTILINE)
+    )
+
     errors: list[str] = []
     index_path = root / "specs" / "INDEX.tsv"
     if not index_path.is_file():
@@ -290,9 +297,7 @@ def main(argv: list[str] | None = None) -> int:
                     errors.append(
                         f"{path}: row {number} ({spec_id or '?'}) has a dec that is not DEC-<n>: {decision}"
                     )
-                elif args.decisions and not re.search(
-                    rf"^## {re.escape(decision)}:", decisions_text, re.MULTILINE
-                ):
+                elif args.decisions and decision not in decision_headings:
                     errors.append(
                         f"{path}: row {number} ({spec_id or '?'}) names {decision}, which is not a heading in {args.decisions}"
                     )
