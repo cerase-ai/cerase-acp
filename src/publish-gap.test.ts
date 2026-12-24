@@ -27,7 +27,7 @@ describe("an auto-merged head still reaches the registry", () => {
     // Not a requirement — a PREMISE. If this ever stops being true (a PAT, a
     // GitHub App) the merge raises events again and the self-heal is dead
     // weight, so this failing is the signal to reconsider the other two.
-    const steps = autoMerge.jobs.merge.steps as Array<Record<string, unknown>>;
+    const steps = autoMerge.jobs["merge-when-green"].steps as Array<Record<string, unknown>>;
     const merging = steps.find((s) => String(s.run ?? "").includes("gh pr merge"));
     expect(merging).toBeDefined();
     expect(JSON.stringify(merging)).toContain("secrets.GITHUB_TOKEN");
