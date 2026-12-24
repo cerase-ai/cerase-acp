@@ -1,7 +1,7 @@
 // Channels on the relay: sealed credentials in the store, the administration
 // port that sets them, the public Telegram hook, and the wiring into the relay.
 
-import { type KeyObject, randomBytes } from "node:crypto";
+import { createHmac, type KeyObject, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -1403,4 +1403,69 @@ describe("relay telegram end to end", () => {
       ]),
     ).toEqual([]);
   }, 20000);
+});
+
+describe("the Slack hook", () => {
+  const SLACK_SECRET = "PLANTED_SLACK_SIGNING_SECRET_9e8f";
+  const SLACK_ADDRESS: Address = { channel: "slack", workspace: "T0123ABCD", chat: "G0987WXYZ", topic: "" };
+
+  function slackMessage(text: string): string {
+    return JSON.stringify({
+      type: "event_callback",
+      team_id: SLACK_ADDRESS.workspace,
+      event_id: "Ev0PV52K21",
+      event: { type: "message", channel: SLACK_ADDRESS.chat, user: "U1", text, ts: "1797999990.000200" },
+    });
+  }
+
+  function postSlack(app: RelayApp, body: string, secret = SLACK_SECRET, method = "POST"): Promise<Response> {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    return fetch(publicHttpUrl(app, "/hooks/slack"), {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        "x-slack-request-timestamp": timestamp,
+        "x-slack-signature": `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:${body}`).digest("hex")}`,
+      },
+      ...(method === "POST" ? { body } : {}),
+    });
+  }
+
+  it("keeps a signed message on its box once, whichever times Slack sends it", async () => {
+    const keys = makeKeys();
+    const box = await setupBoxRoutes({ keys, machine: "box-1", keyId: "key-1", addresses: [SLACK_ADDRESS] });
+    const store = await RouteStore.open({ databaseUrl: pg.url, vault: makeVault(keys), reloadMs: 100, log: silentLog });
+    await store.setChannel("slack", { signing_secret: SLACK_SECRET });
+    await store.close();
+    const { app } = await startApp({ settings: keys });
+    const { client, inbox } = await connectClient({ app, keyId: "key-1", privateKey: box.key.privateKey });
+    await vi.waitFor(() => expect(client.copyConnected()).toHaveLength(1), { timeout: 3000 });
+
+    const body = slackMessage("a che ora parte?");
+    await expectEmpty(await postSlack(app, body, "another-secret"), 401);
+    expect(inbox.routesWaiting()).toEqual([]);
+    await expectEmpty(await postSlack(app, body), 200);
+    await expectEmpty(await postSlack(app, body), 200);
+
+    const route = box.routes[0]!.route;
+    const kept = inbox.next(route);
+    expect(kept?.payload).toMatchObject({ text: "a che ora parte?", sender: "U1" });
+    await inbox.started(kept!);
+    expect(inbox.next(route)).toBeNull();
+
+    expect(
+      await expectJson(await postSlack(app, JSON.stringify({ type: "url_verification", challenge: "3eZbrw1aB" })), 200),
+    ).toEqual({ challenge: "3eZbrw1aB" });
+    await expectEmpty(await postSlack(app, slackMessage("x".repeat(300 * 1024))), 413);
+    await expectEmpty(await postSlack(app, "", SLACK_SECRET, "GET"), 404);
+
+    const draining = app.drain();
+    await expectEmpty(await postSlack(app, body), 503);
+    await draining;
+  }, 20000);
+
+  it("refuses every Slack request while the relay has no Slack app", async () => {
+    const { app } = await startApp();
+    await expectEmpty(await postSlack(app, slackMessage("ciao")), 401);
+  });
 });

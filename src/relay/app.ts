@@ -11,6 +11,7 @@ import { type ChannelApi, guardedVendor } from "./guard.js";
 import { linkOperations, telegramLinking } from "./linking.js";
 import { RelayServer, type RelayTimings, VendorError } from "./server.js";
 import type { RelaySettings } from "./settings.js";
+import { slackWebhook } from "./slack.js";
 import { RouteStore, StoreError } from "./store.js";
 import { secretMatches, telegramAdmin, telegramApi, telegramWebhook } from "./telegram.js";
 import { Vault } from "./vault.js";
@@ -357,6 +358,16 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       log,
     });
 
+    const slack = slackWebhook({
+      signingSecret: () => store.channel("slack")?.signing_secret ?? null,
+      store: { routeAt: (address) => store.routeAt(address) },
+      relay: {
+        deliver: (event) => currentRelay.deliver(event),
+        lastSeen: (machine) => currentRelay.lastSeen(machine),
+      },
+      log,
+    });
+
     store.onRemoved((machine, keyId) => {
       if (keyId === null) {
         cacheVersion += 1;
@@ -400,6 +411,33 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       // Only a file may take longer than this to arrive.
       const late = setTimeout(() => req.destroy(), HTTP_TIMEOUT_MS);
       req.once("close", () => clearTimeout(late));
+      if (pathname === "/hooks/slack" && req.method === "POST") {
+        if (draining) {
+          req.resume();
+          sendEmpty(res, 503);
+          return;
+        }
+        let body: Buffer;
+        try {
+          body = await readBody(req, MAX_HOOK_BODY_BYTES);
+        } catch (error) {
+          sendEmpty(res, error instanceof BodyTooLargeError ? 413 : 400);
+          return;
+        }
+        const header = (name: string): string | undefined => {
+          const value = req.headers[name];
+          return typeof value === "string" ? value : undefined;
+        };
+        const answer = await slack.handle({
+          signature: header("x-slack-signature"),
+          timestamp: header("x-slack-request-timestamp"),
+          contentType: header("content-type"),
+          body,
+        });
+        if (answer.body) sendJson(res, answer.status, answer.body);
+        else sendEmpty(res, answer.status);
+        return;
+      }
       if (pathname === "/hooks/telegram") {
         if (req.method !== "POST") {
           req.resume();
