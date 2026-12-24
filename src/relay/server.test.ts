@@ -928,4 +928,62 @@ describe("RelayServer", () => {
       error: { code: "vendor_failed" },
     });
   });
+
+  it("closes a machine's connection with 4401 on disconnect and leaves other machines connected", async () => {
+    const key1 = makeMachineKey();
+    const key2 = makeMachineKey();
+    const relay = await startRelay({
+      directory: makeDirectory({
+        "key-1": { machine: "m1", publicKey: key1.publicKey },
+        "key-2": { machine: "m2", publicKey: key2.publicKey },
+      }),
+      routes: makeRoutes({ r1: "m1", r2: "m2" }),
+      vendor: {
+        async perform() {
+          return { ok: true };
+        },
+      },
+    });
+    cleanups.push(() => relay.close());
+    const box1 = await connectBox(relay, key1, "key-1");
+    cleanups.push(async () => box1.close());
+    const box2 = await connectBox(relay, key2, "key-2");
+    cleanups.push(async () => box2.close());
+
+    relay.server.disconnect("missing");
+    relay.server.disconnect("m1");
+    expect((await box1.closed).code).toBe(4401);
+    await waitFor(() => !relay.server.connected("m1"), 2000, "m1 disconnected");
+    expect(relay.server.connected("m2")).toBe(true);
+    expect(box2.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("closes a machine's connection on disconnect with a key id only when it used that key", async () => {
+    const key1 = makeMachineKey();
+    const key2 = makeMachineKey();
+    const relay = await startRelay({
+      directory: makeDirectory({
+        "key-1": { machine: "m1", publicKey: key1.publicKey },
+        "key-2": { machine: "m1", publicKey: key2.publicKey },
+      }),
+      routes: makeRoutes({ r1: "m1" }),
+      vendor: {
+        async perform() {
+          return { ok: true };
+        },
+      },
+    });
+    cleanups.push(() => relay.close());
+    const box = await connectBox(relay, key1, "key-1");
+    cleanups.push(async () => box.close());
+
+    relay.server.disconnect("m1", "key-2");
+    await delay(50);
+    expect(relay.server.connected("m1")).toBe(true);
+    expect(box.ws.readyState).toBe(WebSocket.OPEN);
+
+    relay.server.disconnect("m1", "key-1");
+    expect((await box.closed).code).toBe(4401);
+    await waitFor(() => !relay.server.connected("m1"), 2000, "m1 disconnected with its key");
+  });
 });

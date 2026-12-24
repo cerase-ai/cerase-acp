@@ -250,6 +250,14 @@ export class RelayServer {
     return conn !== undefined && conn.state === "ready" && conn.ws.readyState === WebSocket.OPEN;
   }
 
+  /** Close a machine's connection with 4401, only when it used that key. */
+  disconnect(machine: string, keyId?: string): void {
+    const conn = this.connections.get(machine);
+    if (!conn) return;
+    if (keyId !== undefined && conn.keyId !== keyId) return;
+    this.closeConnection(conn, 4401, AUTH_REASON);
+  }
+
   lastSeen(machine: string): number | null {
     return this.lastSeenAt.get(machine) ?? null;
   }

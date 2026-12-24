@@ -1,0 +1,751 @@
+// The route store: one Postgres database shared by relay copies, everything a
+// message needs in memory, and notifications or a periodic reload to stay in step.
+
+import { createHash, createPublicKey, type KeyObject, randomBytes } from "node:crypto";
+import { Client, Pool, type PoolClient, type QueryResult, type QueryResultRow } from "pg";
+import type { Logger } from "pino";
+import { makeLogger } from "../logger.js";
+import type { KeyDirectory, RouteTable } from "./server.js";
+import type { Vault } from "./vault.js";
+
+export interface Address {
+  channel: string;
+  workspace: string;
+  chat: string;
+  topic: string;
+}
+
+export interface Route {
+  route: string;
+  machine: string;
+  person: string;
+  assistant: string;
+  language: string;
+  channel: string;
+  address: Address;
+}
+
+export type StoreErrorCode = "unavailable" | "taken" | "unknown_machine" | "unknown_route" | "invalid_code";
+
+export class StoreError extends Error {
+  readonly code: StoreErrorCode;
+
+  constructor(code: StoreErrorCode) {
+    super(code);
+    this.name = "StoreError";
+    this.code = code;
+  }
+}
+
+interface KeyEntry {
+  machine: string;
+  publicKey: KeyObject;
+}
+
+interface MemoryState {
+  companies: Map<string, string>;
+  keys: Map<string, KeyEntry>;
+  routes: Map<string, Route>;
+  routeByAddress: Map<string, string>;
+}
+
+interface RouteRow {
+  route: string;
+  machine: string;
+  person: string;
+  assistant: string;
+  language: string;
+  channel: string;
+  lookup: string;
+  seal: string;
+}
+
+const DEFAULT_RELOAD_MS = 20000;
+const NOTIFY_CHANNEL = "cerase_relay_changes";
+const MIGRATION_LOCK = 718293461;
+const CONNECT_TIMEOUT_MS = 1000;
+const STATEMENT_TIMEOUT_MS = 1500;
+const QUERY_TIMEOUT_MS = 1500;
+const MIN_RECONNECT_MS = 200;
+const MAX_RECONNECT_MS = 5000;
+
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE machines (
+    machine text PRIMARY KEY,
+    company text NOT NULL
+  );
+  CREATE TABLE machine_keys (
+    key_id text PRIMARY KEY,
+    machine text NOT NULL REFERENCES machines(machine) ON DELETE CASCADE,
+    public_key text NOT NULL
+  );
+  CREATE INDEX machine_keys_machine_idx ON machine_keys (machine);
+  CREATE TABLE workspaces (
+    channel text NOT NULL,
+    lookup text NOT NULL,
+    seal text NOT NULL,
+    machine text NOT NULL REFERENCES machines(machine) ON DELETE CASCADE,
+    PRIMARY KEY (channel, lookup)
+  );
+  CREATE TABLE routes (
+    route text PRIMARY KEY,
+    machine text NOT NULL REFERENCES machines(machine) ON DELETE CASCADE,
+    person text NOT NULL,
+    assistant text NOT NULL,
+    language text NOT NULL,
+    channel text NOT NULL,
+    lookup text NOT NULL UNIQUE,
+    seal text NOT NULL
+  );
+  CREATE INDEX routes_machine_idx ON routes (machine);
+  CREATE TABLE link_codes (
+    code_hash text PRIMARY KEY,
+    machine text NOT NULL REFERENCES machines(machine) ON DELETE CASCADE,
+    person text NOT NULL,
+    channel text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    used boolean NOT NULL DEFAULT false
+  );
+  CREATE INDEX link_codes_machine_idx ON link_codes (machine);
+  `,
+];
+
+function emptyMemory(): MemoryState {
+  return {
+    companies: new Map(),
+    keys: new Map(),
+    routes: new Map(),
+    routeByAddress: new Map(),
+  };
+}
+
+function cloneRoute(route: Route): Route {
+  return { ...route, address: { ...route.address } };
+}
+
+function parseAddress(value: unknown): Address | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.channel !== "string" ||
+    typeof record.workspace !== "string" ||
+    typeof record.chat !== "string" ||
+    typeof record.topic !== "string"
+  ) {
+    return null;
+  }
+  return {
+    channel: record.channel,
+    workspace: record.workspace,
+    chat: record.chat,
+    topic: record.topic,
+  };
+}
+
+function safeErrorCode(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Za-z0-9_]{1,24}$/.test(code)) return code;
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === "string" && /^[A-Za-z0-9_]{1,40}$/.test(name)) return name;
+  }
+  return "unknown";
+}
+
+function toStoreError(error: unknown): StoreError {
+  if (error instanceof StoreError) return error;
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (code === "23505") return new StoreError("taken");
+    if (code === "23503") return new StoreError("unknown_machine");
+  }
+  return new StoreError("unavailable");
+}
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+export class RouteStore implements KeyDirectory, RouteTable {
+  private readonly vault: Vault;
+  private readonly reloadMs: number;
+  private readonly log: Logger;
+  private readonly clientConfig: {
+    connectionString: string;
+    connectionTimeoutMillis: number;
+    statement_timeout: number;
+    query_timeout: number;
+  };
+  private readonly pool: Pool;
+  private memory: MemoryState = emptyMemory();
+  private readonly removedListeners: Array<(machine: string, keyId: string | null) => void> = [];
+
+  private listener?: Client;
+  private listenerReconnectTimer?: NodeJS.Timeout;
+  private listenerAttempt = 0;
+  private reloadTimer?: NodeJS.Timeout;
+  private reloadRunning = false;
+  private reloadWanted = false;
+  private mutationVersion = 0;
+  private started = false;
+  private stopped = false;
+
+  private constructor(options: { databaseUrl: string; vault: Vault; reloadMs: number; log: Logger }) {
+    this.vault = options.vault;
+    this.reloadMs = options.reloadMs;
+    this.log = options.log;
+    this.clientConfig = {
+      connectionString: options.databaseUrl,
+      connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+      statement_timeout: STATEMENT_TIMEOUT_MS,
+      query_timeout: QUERY_TIMEOUT_MS,
+    };
+    this.pool = new Pool({ ...this.clientConfig, max: 10 });
+    this.pool.on("error", (error) => this.logSafe("relay store pool error", error));
+    this.pool.on("connect", (client) => {
+      client.on("error", (error) => this.logSafe("relay store client error", error));
+    });
+  }
+
+  static async open(options: {
+    databaseUrl: string;
+    vault: Vault;
+    reloadMs?: number;
+    log?: Logger;
+    signal?: AbortSignal;
+  }): Promise<RouteStore> {
+    const store = new RouteStore({
+      databaseUrl: options.databaseUrl,
+      vault: options.vault,
+      reloadMs: options.reloadMs ?? DEFAULT_RELOAD_MS,
+      log: options.log ?? makeLogger("cerase-acp.relay.store"),
+    });
+    let attempt = 0;
+    for (;;) {
+      if (options.signal?.aborted) {
+        await store.close();
+        throw new StoreError("unavailable");
+      }
+      try {
+        await store.migrate();
+        await store.connectListenerOnce();
+        store.started = true;
+        const snapshot = await store.readSnapshot();
+        store.replaceMemory(snapshot);
+        store.startTimers();
+        return store;
+      } catch (error) {
+        store.logSafe("relay store open attempt failed", error);
+        store.started = false;
+        store.clearListenerReconnect();
+        await store.dropListener();
+        const waitMs = Math.min(MAX_RECONNECT_MS, MIN_RECONNECT_MS * 2 ** Math.min(attempt, 5));
+        attempt += 1;
+        await wait(waitMs, options.signal);
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.started = false;
+    if (this.reloadTimer) {
+      clearInterval(this.reloadTimer);
+      this.reloadTimer = undefined;
+    }
+    this.clearListenerReconnect();
+    await this.dropListener();
+    try {
+      await this.pool.end();
+    } catch {
+      // The pool is already closed.
+    }
+    this.removedListeners.length = 0;
+  }
+
+  async addMachine(m: { machine: string; company: string }): Promise<void> {
+    await this.mutate(async (client) => {
+      await client.query(
+        `INSERT INTO machines (machine, company) VALUES ($1, $2)
+         ON CONFLICT (machine) DO UPDATE SET company = EXCLUDED.company`,
+        [m.machine, m.company],
+      );
+    });
+    const next = this.cloneMemory();
+    next.companies.set(m.machine, m.company);
+    this.applyMemory(next);
+  }
+
+  async addKey(m: { machine: string; keyId: string; publicKey: KeyObject }): Promise<void> {
+    const exported = m.publicKey.export({ type: "spki", format: "pem" });
+    const pem = typeof exported === "string" ? exported : exported.toString("utf8");
+    await this.mutate(async (client) => {
+      const result = await client.query(
+        `INSERT INTO machine_keys (key_id, machine, public_key) VALUES ($1, $2, $3)
+         ON CONFLICT (key_id) DO UPDATE SET public_key = EXCLUDED.public_key
+         WHERE machine_keys.machine = EXCLUDED.machine`,
+        [m.keyId, m.machine, pem],
+      );
+      if ((result.rowCount ?? 0) === 0) throw new StoreError("taken");
+    });
+    const next = this.cloneMemory();
+    next.keys.set(m.keyId, { machine: m.machine, publicKey: m.publicKey });
+    this.applyMemory(next);
+  }
+
+  async dropKey(keyId: string): Promise<void> {
+    await this.mutate(async (client) => {
+      await client.query("DELETE FROM machine_keys WHERE key_id = $1", [keyId]);
+    });
+    const next = this.cloneMemory();
+    next.keys.delete(keyId);
+    this.applyMemory(next);
+  }
+
+  async removeMachine(machine: string): Promise<void> {
+    await this.mutate(async (client) => {
+      await client.query("DELETE FROM machines WHERE machine = $1", [machine]);
+    });
+    const next = this.cloneMemory();
+    next.companies.delete(machine);
+    for (const [keyId, entry] of next.keys) {
+      if (entry.machine === machine) next.keys.delete(keyId);
+    }
+    for (const [routeId, route] of next.routes) {
+      if (route.machine !== machine) continue;
+      next.routes.delete(routeId);
+      const lookup = this.addressLookup(route.address);
+      if (next.routeByAddress.get(lookup) === routeId) next.routeByAddress.delete(lookup);
+    }
+    this.applyMemory(next);
+  }
+
+  company(machine: string): string | null {
+    return this.memory.companies.get(machine) ?? null;
+  }
+
+  publicKey(keyId: string): Promise<{ machine: string; publicKey: KeyObject } | null> {
+    const entry = this.memory.keys.get(keyId);
+    if (!entry) return Promise.resolve(null);
+    return Promise.resolve({ machine: entry.machine, publicKey: entry.publicKey });
+  }
+
+  async bindWorkspace(w: { channel: string; workspace: string; machine: string }): Promise<void> {
+    const lookup = this.vault.lookup([w.workspace]);
+    const seal = this.vault.seal(w.workspace, ["workspaces", lookup]);
+    await this.mutate(async (client) => {
+      const result = await client.query(
+        `INSERT INTO workspaces (channel, lookup, seal, machine)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (channel, lookup) DO UPDATE
+         SET seal = EXCLUDED.seal
+         WHERE workspaces.machine = EXCLUDED.machine
+         RETURNING machine`,
+        [w.channel, lookup, seal, w.machine],
+      );
+      if ((result.rowCount ?? 0) === 0) throw new StoreError("taken");
+    });
+  }
+
+  async addRoute(r: {
+    machine: string;
+    person: string;
+    assistant: string;
+    language: string;
+    address: Address;
+  }): Promise<Route> {
+    const lookup = this.addressLookup(r.address);
+    const seal = this.vault.seal(JSON.stringify(r.address), ["routes", lookup]);
+    const newRouteId = randomBytes(18).toString("base64url");
+    const route = await this.mutate(async (client) => {
+      const result = await client.query<Omit<RouteRow, "seal">>(
+        `INSERT INTO routes (route, machine, person, assistant, language, channel, lookup, seal)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (lookup) DO UPDATE
+         SET person = EXCLUDED.person,
+             assistant = EXCLUDED.assistant,
+             language = EXCLUDED.language
+         WHERE routes.machine = EXCLUDED.machine
+         RETURNING route, machine, person, assistant, language, channel, lookup`,
+        [newRouteId, r.machine, r.person, r.assistant, r.language, r.address.channel, lookup, seal],
+      );
+      const row = result.rows[0];
+      if (!row) throw new StoreError("taken");
+      return {
+        route: row.route,
+        machine: row.machine,
+        person: row.person,
+        assistant: row.assistant,
+        language: row.language,
+        channel: row.channel,
+        address: { ...r.address },
+      };
+    });
+    const next = this.cloneMemory();
+    next.routes.set(route.route, cloneRoute(route));
+    next.routeByAddress.set(lookup, route.route);
+    this.applyMemory(next);
+    return cloneRoute(route);
+  }
+
+  async removeRoute(machine: string, route: string): Promise<void> {
+    const removed = await this.mutate(async (client) => {
+      const result = await client.query<{ route: string; lookup: string }>(
+        "DELETE FROM routes WHERE route = $1 AND machine = $2 RETURNING route, lookup",
+        [route, machine],
+      );
+      const row = result.rows[0];
+      if (!row) throw new StoreError("unknown_route");
+      return row;
+    });
+    const next = this.cloneMemory();
+    next.routes.delete(removed.route);
+    if (next.routeByAddress.get(removed.lookup) === removed.route) {
+      next.routeByAddress.delete(removed.lookup);
+    }
+    this.applyMemory(next);
+  }
+
+  routeAt(address: Address): Route | null {
+    const lookup = this.addressLookup(address);
+    const routeId = this.memory.routeByAddress.get(lookup);
+    if (routeId === undefined) return null;
+    const route = this.memory.routes.get(routeId);
+    return route ? cloneRoute(route) : null;
+  }
+
+  get(route: string): Route | null {
+    const found = this.memory.routes.get(route);
+    return found ? cloneRoute(found) : null;
+  }
+
+  machineOf(route: string): string | null {
+    return this.memory.routes.get(route)?.machine ?? null;
+  }
+
+  async makeCode(c: { machine: string; person: string; channel: string }): Promise<string> {
+    const code = randomBytes(32).toString("base64url");
+    const hash = createHash("sha256").update(code, "utf8").digest("hex");
+    await this.query(
+      `INSERT INTO link_codes (code_hash, machine, person, channel, expires_at)
+       VALUES ($1, $2, $3, $4, now() + interval '10 minutes')`,
+      [hash, c.machine, c.person, c.channel],
+    );
+    return code;
+  }
+
+  async useCode(channel: string, code: string): Promise<{ machine: string; person: string }> {
+    const hash = createHash("sha256").update(code, "utf8").digest("hex");
+    const result = await this.query<{ machine: string; person: string }>(
+      `UPDATE link_codes
+       SET used = true
+       WHERE code_hash = $1 AND channel = $2 AND used = false AND expires_at > now()
+       RETURNING machine, person`,
+      [hash, channel],
+    );
+    const row = result.rows[0];
+    if (!row) throw new StoreError("invalid_code");
+    return { machine: row.machine, person: row.person };
+  }
+
+  onRemoved(listener: (machine: string, keyId: string | null) => void): void {
+    this.removedListeners.push(listener);
+  }
+
+  private addressLookup(address: Address): string {
+    return this.vault.lookup([address.channel, address.workspace, address.chat, address.topic]);
+  }
+
+  private cloneMemory(): MemoryState {
+    return {
+      companies: new Map(this.memory.companies),
+      keys: new Map(this.memory.keys),
+      routes: new Map(this.memory.routes),
+      routeByAddress: new Map(this.memory.routeByAddress),
+    };
+  }
+
+  private applyMemory(next: MemoryState): void {
+    this.mutationVersion += 1;
+    this.replaceMemory(next);
+  }
+
+  private replaceMemory(next: MemoryState): void {
+    const removed: Array<[string, string | null]> = [];
+    for (const machine of this.memory.companies.keys()) {
+      if (!next.companies.has(machine)) removed.push([machine, null]);
+    }
+    for (const [keyId, entry] of this.memory.keys) {
+      if (!next.keys.has(keyId) && next.companies.has(entry.machine)) {
+        removed.push([entry.machine, keyId]);
+      }
+    }
+    this.memory = next;
+    for (const [machine, keyId] of removed) {
+      for (const listener of this.removedListeners) {
+        try {
+          listener(machine, keyId);
+        } catch (error) {
+          this.logSafe("relay store onRemoved listener failed", error);
+        }
+      }
+    }
+  }
+
+  private logSafe(message: string, error: unknown): void {
+    this.log.warn({ code: safeErrorCode(error) }, message);
+  }
+
+  private async query<T extends QueryResultRow>(sql: string, params: unknown[]): Promise<QueryResult<T>> {
+    try {
+      return await this.pool.query<T>(sql, params);
+    } catch (error) {
+      throw toStoreError(error);
+    }
+  }
+
+  private async mutate<T>(run: (client: PoolClient) => Promise<T>, notify = true): Promise<T> {
+    let client: PoolClient | undefined;
+    let failed = false;
+    try {
+      client = await this.pool.connect();
+      await client.query("BEGIN");
+      const result = await run(client);
+      if (notify) await client.query("SELECT pg_notify($1, '')", [NOTIFY_CHANNEL]);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      failed = true;
+      throw toStoreError(error);
+    } finally {
+      if (client) client.release(failed);
+    }
+  }
+
+  private async migrate(): Promise<void> {
+    let client: PoolClient | undefined;
+    let failed = false;
+    try {
+      client = await this.pool.connect();
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS schema_version (
+          version integer PRIMARY KEY,
+          applied_at timestamptz NOT NULL DEFAULT now()
+        )`,
+      );
+      const result = await client.query<{ version: number | null }>(
+        "SELECT max(version) AS version FROM schema_version",
+      );
+      const current = Number(result.rows[0]?.version ?? 0);
+      for (let index = current; index < MIGRATIONS.length; index += 1) {
+        await client.query(MIGRATIONS[index]!);
+        await client.query("INSERT INTO schema_version (version) VALUES ($1)", [index + 1]);
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      failed = true;
+      throw toStoreError(error);
+    } finally {
+      if (client) client.release(failed);
+    }
+  }
+
+  private async readSnapshot(): Promise<MemoryState> {
+    let client: PoolClient | undefined;
+    let failed = false;
+    try {
+      client = await this.pool.connect();
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const machineRows = await client.query<{ machine: string; company: string }>(
+        "SELECT machine, company FROM machines",
+      );
+      const keyRows = await client.query<{ key_id: string; machine: string; public_key: string }>(
+        "SELECT key_id, machine, public_key FROM machine_keys",
+      );
+      const routeRows = await client.query<RouteRow>(
+        "SELECT route, machine, person, assistant, language, channel, lookup, seal FROM routes",
+      );
+      await client.query("COMMIT");
+
+      const next = emptyMemory();
+      for (const row of machineRows.rows) next.companies.set(row.machine, row.company);
+      for (const row of keyRows.rows) {
+        next.keys.set(row.key_id, { machine: row.machine, publicKey: createPublicKey(row.public_key) });
+      }
+      let unopened = 0;
+      for (const row of routeRows.rows) {
+        const address = this.openAddress(row);
+        if (address === null) {
+          unopened += 1;
+          continue;
+        }
+        const route: Route = {
+          route: row.route,
+          machine: row.machine,
+          person: row.person,
+          assistant: row.assistant,
+          language: row.language,
+          channel: row.channel,
+          address,
+        };
+        next.routes.set(route.route, route);
+        next.routeByAddress.set(row.lookup, route.route);
+      }
+      if (unopened > 0) {
+        this.log.error({ unopened, routes: routeRows.rows.length }, "relay store cannot open routes with its seal key");
+      }
+      await client.query("DELETE FROM link_codes WHERE used = true OR expires_at <= now()");
+      return next;
+    } catch (error) {
+      failed = true;
+      throw toStoreError(error);
+    } finally {
+      if (client) client.release(failed);
+    }
+  }
+
+  private openAddress(row: RouteRow): Address | null {
+    const text = this.vault.unseal(row.seal, ["routes", row.lookup]);
+    if (text === null) return null;
+    try {
+      return parseAddress(JSON.parse(text));
+    } catch {
+      return null;
+    }
+  }
+
+  private startTimers(): void {
+    this.reloadTimer = setInterval(() => this.requestReload(), Math.max(1, this.reloadMs));
+  }
+
+  private requestReload(): void {
+    if (this.stopped) return;
+    if (this.reloadRunning) {
+      this.reloadWanted = true;
+      return;
+    }
+    this.reloadRunning = true;
+    void this.runReload();
+  }
+
+  private async runReload(): Promise<void> {
+    try {
+      do {
+        this.reloadWanted = false;
+        const ok = await this.reloadOnce();
+        if (!ok) break;
+      } while (this.reloadWanted && !this.stopped);
+    } finally {
+      this.reloadRunning = false;
+    }
+  }
+
+  private async reloadOnce(): Promise<boolean> {
+    try {
+      for (;;) {
+        if (this.stopped) return false;
+        const version = this.mutationVersion;
+        const snapshot = await this.readSnapshot();
+        if (this.stopped) return false;
+        if (this.mutationVersion !== version) continue;
+        this.replaceMemory(snapshot);
+        return true;
+      }
+    } catch (error) {
+      this.logSafe("relay store reload failed", error);
+      return false;
+    }
+  }
+
+  private async connectListenerOnce(): Promise<void> {
+    if (this.stopped) throw new StoreError("unavailable");
+    const client = new Client(this.clientConfig);
+    client.on("error", (error) => {
+      this.logSafe("relay store listener error", error);
+      this.handleListenerEnd(client);
+    });
+    client.on("end", () => this.handleListenerEnd(client));
+    client.on("notification", (message) => {
+      if (message.channel === NOTIFY_CHANNEL) this.requestReload();
+    });
+    this.listener = client;
+    try {
+      await client.connect();
+      if (this.stopped) throw new StoreError("unavailable");
+      await client.query(`LISTEN ${NOTIFY_CHANNEL}`);
+      this.listenerAttempt = 0;
+    } catch (error) {
+      if (this.listener === client) this.listener = undefined;
+      client.removeAllListeners();
+      client.on("error", () => {});
+      await client.end().catch(() => {});
+      throw error;
+    }
+  }
+
+  private handleListenerEnd(client: Client): void {
+    if (this.listener !== client) return;
+    this.listener = undefined;
+    client.removeAllListeners();
+    client.on("error", () => {});
+    void client.end().catch(() => {});
+    if (!this.started || this.stopped) return;
+    this.scheduleListenerReconnect();
+  }
+
+  private scheduleListenerReconnect(): void {
+    if (this.stopped || this.listenerReconnectTimer) return;
+    const delay = Math.min(MAX_RECONNECT_MS, MIN_RECONNECT_MS * 2 ** Math.min(this.listenerAttempt, 5));
+    this.listenerAttempt += 1;
+    this.listenerReconnectTimer = setTimeout(() => {
+      this.listenerReconnectTimer = undefined;
+      void this.reconnectListener();
+    }, delay);
+  }
+
+  private async reconnectListener(): Promise<void> {
+    if (this.stopped || this.listener) return;
+    try {
+      await this.connectListenerOnce();
+      this.requestReload();
+    } catch (error) {
+      if (this.stopped) return;
+      this.logSafe("relay store listener reconnect failed", error);
+      this.scheduleListenerReconnect();
+    }
+  }
+
+  private clearListenerReconnect(): void {
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer);
+      this.listenerReconnectTimer = undefined;
+    }
+  }
+
+  private async dropListener(): Promise<void> {
+    const client = this.listener;
+    this.listener = undefined;
+    if (!client) return;
+    client.removeAllListeners();
+    client.on("error", () => {});
+    try {
+      await client.end();
+    } catch {
+      // The client is already closed.
+    }
+  }
+}
