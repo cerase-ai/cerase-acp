@@ -1,7 +1,9 @@
 name: Build & publish Docker image
 
-# Builds the cerase-acp Docker image and publishes it to the
-# GitHub Container Registry (ghcr.io/cerase-ai/cerase-acp).
+# Builds this repo's two Docker images and publishes them to the GitHub
+# Container Registry under ghcr.io/cerase-ai:
+#   - cerase-acp    the bridge on each machine            (Dockerfile)
+#   - cerase-relay  the relay on the management plane     (Dockerfile.relay)
 #
 # Triggers:
 #   - push to main           → tags: latest, main, sha-<short>
@@ -23,7 +25,6 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/cerase-acp
 
 # M-CI-1: serialise publishes per ref so two rapid pushes can't race
 # and move :latest backwards.
@@ -45,6 +46,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+    strategy:
+      # One image that fails its scan leaves the other published.
+      fail-fast: false
+      matrix:
+        # `scripts/_registry_images.sh` reads the `- image:` lines, so the
+        # weekly prune and the check that a commit was published cover both.
+        include:
+          - image: cerase-acp
+            context: .
+            file: ./Dockerfile
+            description: Multi-channel DM bridge for Cerase (Discord / Slack / Workspace Chat / Telegram)
+          - image: cerase-relay
+            context: .
+            file: ./Dockerfile.relay
+            description: Relay between the Cerase chat apps and the machines their messages belong to
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +80,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
           # Tagging strategy:
           #   - branch=main          → tag `main` + tag `latest`
           #   - branch != main       → tag `<branch-slug>`
@@ -81,8 +97,8 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-,format=short
           labels: |
-            org.opencontainers.image.title=cerase-acp
-            org.opencontainers.image.description=Multi-channel DM bridge for Cerase (Discord / Slack / Workspace Chat / Telegram)
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
 
@@ -100,12 +116,12 @@ jobs:
       - name: Build image (load for scan)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
-          file: ./Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           load: true
-          tags: cerase-acp:scan
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ matrix.image }}:scan
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           no-cache-filters: runtime
           provenance: false
 
@@ -115,7 +131,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: cerase-acp:scan
+          image-ref: ${{ matrix.image }}:scan
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
@@ -127,11 +143,11 @@ jobs:
       - name: Build & push image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
-          file: ./Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           provenance: false

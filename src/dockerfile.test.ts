@@ -7,6 +7,7 @@ import { parse } from "yaml";
 // dockerfile.test.ts lives at src/dockerfile.test.ts → repo root is one dir up.
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const dockerfile = readFileSync(join(repoRoot, "Dockerfile"), "utf8");
+const relayDockerfile = readFileSync(join(repoRoot, "Dockerfile.relay"), "utf8");
 const dockerignore = readFileSync(join(repoRoot, ".dockerignore"), "utf8");
 
 // Lightweight Dockerfile lint — locks in the structural decisions
@@ -200,6 +201,46 @@ function finalStageUserDefect(text: string): string | undefined {
   const name = user.split(":")[0]!.toLowerCase();
   return name === "root" || name === "0" ? `the final stage runs as ${user}` : undefined;
 }
+
+describe("the relay's image", () => {
+  const publish = parse(readFileSync(join(repoRoot, ".github/workflows/docker-publish.yml"), "utf8"));
+  const lines = (text: string, word: string) => text.split("\n").filter((l) => new RegExp(`^${word}\\s`, "i").test(l));
+
+  it("is published and scanned beside the bridge's, each from its own Dockerfile and cache", () => {
+    const job = publish.jobs["build-and-push"];
+    expect(job.strategy.matrix.include.map((e: { image: string; file: string }) => [e.image, e.file])).toEqual([
+      ["cerase-acp", "./Dockerfile"],
+      ["cerase-relay", "./Dockerfile.relay"],
+    ]);
+    const builds = (job.steps as { uses?: string; with?: Record<string, unknown> }[]).filter((s) =>
+      String(s.uses ?? "").startsWith("docker/build-push-action"),
+    );
+    expect(builds).toHaveLength(2);
+    for (const build of builds) {
+      expect(build.with!.file).toBe("${{ matrix.file }}");
+      expect(build.with!["cache-from"]).toBe("type=gha,scope=${{ matrix.image }}");
+    }
+  });
+
+  it("starts from the same bases as the bridge's, so one advisory is fixed once", () => {
+    expect(lines(relayDockerfile, "FROM")).toEqual(lines(dockerfile, "FROM"));
+    expect(relayDockerfile).toMatch(/apt-get update[\s\S]*?apt-get -y upgrade[\s\S]*?apt-get install/);
+  });
+
+  it("carries no Docker client and no npm, and runs as a named user under tini", () => {
+    const runtime = relayDockerfile.slice(relayDockerfile.lastIndexOf("\nFROM "));
+    expect(runtime).not.toMatch(/docker\.io|docker\.sock/);
+    expect(runtime).toMatch(/rm -rf[^\n]*\/usr\/local\/lib\/node_modules\/npm/);
+    expect(finalStageUserDefect(relayDockerfile)).toBeUndefined();
+    expect(runtime).toMatch(/ENTRYPOINT \["\/usr\/bin\/tini",\s*"--"\]/);
+    expect(runtime).toMatch(/CMD \["node", "\/app\/dist\/relay\/main\.js"\]/);
+  });
+
+  it("asks the public port's /healthz whether the copy takes messages, and exposes that port alone", () => {
+    expect(relayDockerfile).toMatch(/HEALTHCHECK[^\n]*(?:\\\n[^\n]*)*CERASE_RELAY_PORT\|\|7480[^\n]*\/healthz/);
+    expect(lines(relayDockerfile, "EXPOSE")).toEqual(["EXPOSE 7480"]);
+  });
+});
 
 describe("the image runs as a non-root user", () => {
   // The bridge mounts the docker socket; running it as root would hand that

@@ -21,7 +21,7 @@ It is a Node.js/TypeScript service. The other Cerase components it works with:
 
 | | |
 |---|---|
-| Image | `ghcr.io/cerase-ai/cerase-acp`, built from this repo's `Dockerfile` (Node 22, `tini` as PID 1, the Docker CLI) |
+| Image | `ghcr.io/cerase-ai/cerase-acp`, built from this repo's `Dockerfile` (Node 22, `tini` as PID 1, the Docker CLI). `Dockerfile.relay` builds the other image this repo publishes, `cerase-relay`: the process on the management plane that holds the Cerase app of each chat channel (`src/relay/`) |
 | Container | `cerase-acp`, one per Cerase appliance, defined in `cerase-core/docker-compose.yml` |
 | User | `node` (uid 1000, gid 1000) |
 | Config | `/etc/cerase-acp/agents.yaml`, read-only. On an appliance the control-plane renders it into a mounted directory and the bridge reloads it on every change |

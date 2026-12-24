@@ -1,0 +1,559 @@
+// The relay's process: settings, its public HTTP and WebSocket server, and its
+// administration server on another port.
+
+import { createHash, createPublicKey, type KeyObject, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { Pool } from "pg";
+import type { Logger } from "pino";
+import { makeLogger } from "../logger.js";
+import { type ChannelApi, guardedVendor } from "./guard.js";
+import { RelayServer, type RelayTimings } from "./server.js";
+import type { RelaySettings } from "./settings.js";
+import { RouteStore, StoreError } from "./store.js";
+import { Vault } from "./vault.js";
+
+export interface RelayApp {
+  readonly port: number;
+  readonly adminPort: number;
+  drain(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export interface StartRelayOptions {
+  settings: RelaySettings;
+  apis: Record<string, ChannelApi>;
+  timings?: Partial<RelayTimings>;
+  reloadMs?: number;
+  log?: Logger;
+}
+
+const MAX_BODY_BYTES = 64 * 1024;
+const HTTP_TIMEOUT_MS = 10_000;
+const DEFAULT_RELOAD_MS = 20_000;
+const ADMIN_PREFIX = "Bearer ";
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super("body too large");
+    this.name = "BodyTooLargeError";
+  }
+}
+
+class BadBodyError extends Error {
+  constructor() {
+    super("bad body");
+    this.name = "BadBodyError";
+  }
+}
+
+type BodyRead = { ok: true; value: Record<string, unknown> } | { ok: false; status: 400 | 413 };
+
+function safeErrorName(error: unknown): string {
+  if (error instanceof Error) {
+    const name = error.name;
+    if (/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return name;
+  }
+  return "unknown";
+}
+
+function sendJson(res: ServerResponse, status: number, value: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  const text = JSON.stringify(value);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(text, "utf8"),
+    "Cache-Control": "no-store",
+  });
+  res.end(text);
+}
+
+function sendEmpty(res: ServerResponse, status: number): void {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status);
+  res.end();
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const declared = req.headers["content-length"];
+    if (typeof declared === "string") {
+      const length = Number(declared);
+      if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+        req.resume();
+        reject(new BodyTooLargeError());
+        return;
+      }
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    function finish(settle: () => void): void {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      settle();
+    }
+
+    function onData(chunk: Buffer | string): void {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        chunks.length = 0;
+        req.off("data", onData);
+        req.resume();
+        finish(() => reject(new BodyTooLargeError()));
+        return;
+      }
+      chunks.push(buf);
+    }
+
+    function onEnd(): void {
+      finish(() => resolve(Buffer.concat(chunks)));
+    }
+
+    function onError(): void {
+      finish(() => reject(new BadBodyError()));
+    }
+
+    function onAborted(): void {
+      finish(() => reject(new BadBodyError()));
+    }
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+  });
+}
+
+function parseJsonObject(body: Buffer): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+async function readJsonObject(req: IncomingMessage): Promise<BodyRead> {
+  let body: Buffer;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) return { ok: false, status: 413 };
+    return { ok: false, status: 400 };
+  }
+  const value = parseJsonObject(body);
+  if (value === null) return { ok: false, status: 400 };
+  return { ok: true, value };
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim().length === 0) return null;
+  return value;
+}
+
+function storeErrorAnswer(error: unknown): { status: number; error: string } | null {
+  if (!(error instanceof StoreError)) return null;
+  switch (error.code) {
+    case "unavailable":
+      return { status: 503, error: "unavailable" };
+    case "unknown_machine":
+      return { status: 404, error: "unknown_machine" };
+    case "unknown_route":
+      return { status: 404, error: "unknown_route" };
+    case "taken":
+      return { status: 409, error: "taken" };
+    case "invalid_code":
+      return { status: 400, error: "invalid_code" };
+  }
+  return null;
+}
+
+function listenServer(server: Server, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port);
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  if (!server.listening) return Promise.resolve();
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
+function addressPort(server: Server): number {
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("server has no port");
+  return address.port;
+}
+
+export async function startRelay(options: StartRelayOptions): Promise<RelayApp> {
+  const { settings } = options;
+  const log = options.log ?? makeLogger("cerase-acp.relay");
+  const reloadMs = options.reloadMs ?? DEFAULT_RELOAD_MS;
+  const vault = new Vault({ lookupKey: settings.lookupKey, sealKey: settings.sealKey });
+  const store = await RouteStore.open({
+    databaseUrl: settings.databaseUrl,
+    vault,
+    reloadMs,
+    log,
+  });
+
+  let pool: Pool | undefined;
+  let relay: RelayServer | undefined;
+  let publicServer: Server | undefined;
+  let adminServer: Server | undefined;
+  let refreshTimer: NodeJS.Timeout | undefined;
+
+  try {
+    const adminPool = new Pool({
+      connectionString: settings.databaseUrl,
+      connectionTimeoutMillis: 1000,
+      statement_timeout: 1500,
+      query_timeout: 1500,
+      max: 2,
+    });
+    pool = adminPool;
+    adminPool.on("error", (error) => {
+      log.warn({ error: safeErrorName(error) }, "relay admin pool error");
+    });
+
+    const machines = new Map<string, { machine: string; company: string }>();
+    let cacheVersion = 0;
+    let refreshRunning = false;
+    let stopped = false;
+    let draining = false;
+    let drainPromise: Promise<void> | undefined;
+    let stopping: Promise<void> | undefined;
+
+    async function refreshMachines(): Promise<void> {
+      if (refreshRunning || stopped) return;
+      refreshRunning = true;
+      try {
+        const version = cacheVersion;
+        const result = await adminPool.query<{ machine: string; company: string }>(
+          "SELECT machine, company FROM machines",
+        );
+        if (stopped || version !== cacheVersion) return;
+        const next = new Map<string, { machine: string; company: string }>();
+        for (const row of result.rows) next.set(row.machine, { machine: row.machine, company: row.company });
+        machines.clear();
+        for (const entry of next.values()) machines.set(entry.machine, entry);
+      } catch (error) {
+        log.warn({ error: safeErrorName(error) }, "relay machine list refresh failed");
+      } finally {
+        refreshRunning = false;
+      }
+    }
+
+    await refreshMachines();
+
+    const expectedTokenDigest = createHash("sha256").update(settings.adminToken, "utf8").digest();
+    const currentRelay = new RelayServer({
+      copy: settings.copy,
+      directory: store,
+      routes: store,
+      vendor: guardedVendor({ store, vault, apis: options.apis }),
+      timings: options.timings,
+      log,
+    });
+    relay = currentRelay;
+
+    store.onRemoved((machine, keyId) => {
+      if (keyId === null) {
+        cacheVersion += 1;
+        machines.delete(machine);
+      }
+      currentRelay.disconnect(machine, keyId ?? undefined);
+    });
+
+    async function handlePublic(req: IncomingMessage, res: ServerResponse): Promise<void> {
+      let pathname: string;
+      try {
+        pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      } catch {
+        req.resume();
+        sendJson(res, 400, { error: "invalid" });
+        return;
+      }
+      if (pathname === "/healthz") {
+        if (req.method !== "GET") req.resume();
+        if (draining) sendJson(res, 503, { status: "draining" });
+        else sendJson(res, 200, { status: "ok" });
+        return;
+      }
+      req.resume();
+      sendEmpty(res, 404);
+    }
+
+    async function handleAdmin(req: IncomingMessage, res: ServerResponse): Promise<void> {
+      const header = req.headers.authorization;
+      let token = "";
+      if (typeof header === "string" && header.startsWith(ADMIN_PREFIX)) {
+        token = header.slice(ADMIN_PREFIX.length);
+      }
+      const providedDigest = createHash("sha256").update(token, "utf8").digest();
+      if (!timingSafeEqual(providedDigest, expectedTokenDigest)) {
+        req.resume();
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+
+      let pathname: string;
+      try {
+        pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      } catch {
+        req.resume();
+        sendJson(res, 400, { error: "invalid" });
+        return;
+      }
+      let segments: string[];
+      try {
+        segments = pathname
+          .split("/")
+          .slice(1)
+          .map((segment) => decodeURIComponent(segment));
+      } catch {
+        req.resume();
+        sendJson(res, 400, { error: "invalid" });
+        return;
+      }
+      const method = req.method ?? "";
+
+      if (segments.length === 1 && segments[0] === "machines") {
+        if (method === "GET") {
+          const list = [...machines.values()]
+            .sort((left, right) => left.machine.localeCompare(right.machine))
+            .map((entry) => ({
+              machine: entry.machine,
+              company: entry.company,
+              connected: currentRelay.connected(entry.machine),
+              lastSeen: currentRelay.lastSeen(entry.machine),
+            }));
+          sendJson(res, 200, list);
+          return;
+        }
+        if (method === "POST") {
+          const read = await readJsonObject(req);
+          if (!read.ok) {
+            sendJson(res, read.status, { error: read.status === 413 ? "too_large" : "invalid" });
+            return;
+          }
+          const machine = nonEmptyString(read.value.machine);
+          const company = nonEmptyString(read.value.company);
+          if (machine === null || company === null) {
+            sendJson(res, 400, { error: "invalid" });
+            return;
+          }
+          try {
+            await store.addMachine({ machine, company });
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+            return;
+          }
+          cacheVersion += 1;
+          machines.set(machine, { machine, company });
+          sendEmpty(res, 201);
+          return;
+        }
+      }
+
+      if (segments.length === 2 && segments[0] === "machines") {
+        const machine = segments[1]!;
+        if (machine.length > 0 && method === "DELETE") {
+          if (store.company(machine) === null) {
+            sendJson(res, 404, { error: "unknown_machine" });
+            return;
+          }
+          try {
+            await store.removeMachine(machine);
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+            return;
+          }
+          cacheVersion += 1;
+          machines.delete(machine);
+          sendEmpty(res, 204);
+          return;
+        }
+      }
+
+      if (segments.length === 3 && segments[0] === "machines" && segments[2] === "keys") {
+        const machine = segments[1]!;
+        if (machine.length > 0 && method === "POST") {
+          const read = await readJsonObject(req);
+          if (!read.ok) {
+            sendJson(res, read.status, { error: read.status === 413 ? "too_large" : "invalid" });
+            return;
+          }
+          const keyId = nonEmptyString(read.value.keyId);
+          const publicKeyText = nonEmptyString(read.value.publicKey);
+          if (keyId === null || publicKeyText === null) {
+            sendJson(res, 400, { error: "invalid" });
+            return;
+          }
+          let publicKey: KeyObject;
+          try {
+            publicKey = createPublicKey(publicKeyText);
+          } catch {
+            sendJson(res, 400, { error: "invalid" });
+            return;
+          }
+          if (publicKey.asymmetricKeyType !== "ed25519") {
+            sendJson(res, 400, { error: "invalid" });
+            return;
+          }
+          try {
+            await store.addKey({ machine, keyId, publicKey });
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+            return;
+          }
+          sendEmpty(res, 201);
+          return;
+        }
+      }
+
+      if (segments.length === 4 && segments[0] === "machines" && segments[2] === "keys") {
+        const machine = segments[1]!;
+        const keyId = segments[3]!;
+        if (machine.length > 0 && keyId.length > 0 && method === "DELETE") {
+          const entry = await store.publicKey(keyId);
+          if (!entry || entry.machine !== machine) {
+            sendJson(res, 404, { error: "unknown_key" });
+            return;
+          }
+          try {
+            await store.dropKey(keyId);
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+            return;
+          }
+          sendEmpty(res, 204);
+          return;
+        }
+      }
+
+      req.resume();
+      sendJson(res, 404, { error: "not_found" });
+    }
+
+    const publicHttp = createServer((req, res) => {
+      void handlePublic(req, res).catch((error: unknown) => {
+        log.error({ error: safeErrorName(error) }, "relay public request failed");
+        if (!res.headersSent) sendJson(res, 500, { error: "internal" });
+        else if (!res.writableEnded) res.end();
+      });
+    });
+    publicServer = publicHttp;
+    const adminHttp = createServer((req, res) => {
+      void handleAdmin(req, res).catch((error: unknown) => {
+        log.error({ error: safeErrorName(error) }, "relay admin request failed");
+        if (!res.headersSent) sendJson(res, 500, { error: "internal" });
+        else if (!res.writableEnded) res.end();
+      });
+    });
+    adminServer = adminHttp;
+
+    publicHttp.requestTimeout = HTTP_TIMEOUT_MS;
+    publicHttp.headersTimeout = HTTP_TIMEOUT_MS;
+    adminHttp.requestTimeout = HTTP_TIMEOUT_MS;
+    adminHttp.headersTimeout = HTTP_TIMEOUT_MS;
+
+    adminHttp.on("upgrade", (_request, socket) => {
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
+
+    currentRelay.attach(publicHttp, "/box");
+    await listenServer(publicHttp, settings.port);
+    const port = addressPort(publicHttp);
+    await listenServer(adminHttp, settings.adminPort);
+    const adminPort = addressPort(adminHttp);
+
+    refreshTimer = setInterval(
+      () => {
+        void refreshMachines();
+      },
+      Math.max(1, reloadMs),
+    );
+    log.info({ copy: settings.copy, port, adminPort }, "relay app started");
+
+    return {
+      port,
+      adminPort,
+      drain(): Promise<void> {
+        if (!drainPromise) {
+          draining = true;
+          drainPromise = currentRelay.drain();
+        }
+        return drainPromise;
+      },
+      stop(): Promise<void> {
+        if (stopping) return stopping;
+        stopped = true;
+        if (refreshTimer) {
+          clearInterval(refreshTimer);
+          refreshTimer = undefined;
+        }
+        stopping = (async () => {
+          await currentRelay.stop();
+          await closeServer(publicHttp);
+          await closeServer(adminHttp);
+          try {
+            await adminPool.end();
+          } catch {
+            // The pool is already closed.
+          }
+          await store.close();
+        })();
+        return stopping;
+      },
+    };
+  } catch (error) {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = undefined;
+    }
+    if (relay) await relay.stop().catch(() => {});
+    if (publicServer) await closeServer(publicServer);
+    if (adminServer) await closeServer(adminServer);
+    if (pool) await pool.end().catch(() => {});
+    await store.close().catch(() => {});
+    throw error;
+  }
+}

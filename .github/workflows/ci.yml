@@ -153,18 +153,26 @@ jobs:
     name: trivy image scan (hard block)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cerase-acp
+            file: Dockerfile
+          - name: cerase-relay
+            file: Dockerfile.relay
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build the runtime image
-        run: docker build -t cerase-acp:scan .
+        run: docker build -f ${{ matrix.file }} -t ${{ matrix.name }}:scan .
 
       - name: Trivy scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: cerase-acp:scan
+          image-ref: ${{ matrix.name }}:scan
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
