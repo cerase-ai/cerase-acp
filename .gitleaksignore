@@ -20,3 +20,11 @@ bcbbc1fdb677e05183bd635ec7073c83bdf8e3c7:src/__tests__/fake-google.ts:generic-ap
 # an answer. They open nothing. Only the two commits that added them.
 1f75f8596348a4c93466bc67e63ba39681d39659:src/relay/telegram.test.ts:generic-api-key:17
 45a339f18687110adccce42f1d8acc0f6bed4cdf:src/relay/channels.test.ts:generic-api-key:583
+
+# src/relay/slack.test.ts carries the example signing secret Slack prints in its
+# own page on verifying requests, so the signature is checked against Slack's
+# published one. src/relay/slack-install.test.ts invents two runs of hex digits.
+# They open nothing. Only the two commits that added them.
+e9494e23271bfccaadc1e3ec2be3fea465f8d1bd:src/relay/slack.test.ts:generic-api-key:12
+aab01a21697eaba855b093d2bab56b236080633d:src/relay/slack-install.test.ts:generic-api-key:23
+aab01a21697eaba855b093d2bab56b236080633d:src/relay/slack-install.test.ts:generic-api-key:24
