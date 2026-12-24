@@ -274,6 +274,7 @@ export function createTelegramAdapter(agent: AgentConfig, dispatcher: Dispatcher
       // notice ended and still opening the page, which shows what was decided.
       try {
         if (ref.channel !== "telegram") throw new Error(`a ${ref.channel} notice cannot be closed on Telegram`);
+        if (!("chatId" in ref)) throw new Error("this notice was posted by the Cerase bot");
         if (!bot) throw new Error(`telegram adapter for agent "${agent.id}" not started — refusing to edit`);
         await bot.telegram.editMessageText(
           ref.chatId,

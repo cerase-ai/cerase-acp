@@ -17,6 +17,8 @@ export interface RelayStatus {
 export interface RelayLink {
   status(): RelayStatus;
   client(): RelayClient | null;
+  /** The messages kept on this box, once the link has been configured. */
+  inbox(): Inbox | null;
   stop(): Promise<void>;
 }
 
@@ -164,6 +166,8 @@ export function startRelayLink(options: RelayLinkOptions): RelayLink {
     if (inbox) return inbox;
     const opened = await Inbox.open(join(options.stateDir, "relay"));
     inbox = opened;
+    // What a previous bridge took and did not start.
+    for (const route of opened.routesWaiting()) onMessage(route);
     return opened;
   }
 
@@ -306,6 +310,9 @@ export function startRelayLink(options: RelayLinkOptions): RelayLink {
     },
     client(): RelayClient | null {
       return client;
+    },
+    inbox(): Inbox | null {
+      return inbox;
     },
     stop,
   };

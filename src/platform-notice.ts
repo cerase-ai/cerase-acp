@@ -50,6 +50,8 @@ export type NoticeRef =
   | { channel: "discord"; channelId: string; messageId: string }
   | { channel: "slack"; channelId: string; ts: string }
   | { channel: "telegram"; chatId: string; messageId: number }
+  /** A message of the Cerase bot, named by the relay (telegram-relay-adapter.ts). */
+  | { channel: "telegram"; route: string; message: string }
   | { channel: "workspace_chat"; name: string }
   | { channel: "teams"; serviceUrl: string; conversationId: string; activityId: string };
 
@@ -71,6 +73,9 @@ export function parseNoticeRef(value: unknown): NoticeRef | undefined {
       return channelId && ts ? { channel: "slack", channelId, ts } : undefined;
     }
     case "telegram": {
+      const route = text("route");
+      const message = text("message");
+      if (route && message) return { channel: "telegram", route, message };
       const chatId = text("chatId");
       const messageId = rec.messageId;
       return chatId && typeof messageId === "number" && Number.isInteger(messageId)

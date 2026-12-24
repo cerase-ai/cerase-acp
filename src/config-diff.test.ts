@@ -192,6 +192,7 @@ describe("diffConfigs", () => {
       channel: "slack",
       bot_token: "xoxb-1",
       slack_app_token: "xapp-1",
+      transport: "own_app",
       allowed_users: ["U1"],
       cwd: "/home/agent/cerase/workspace",
       mode: "cerase",
@@ -208,6 +209,7 @@ describe("diffConfigs", () => {
       channel: "telegram",
       bot_token: "xoxb-2",
       slack_app_token: "xapp-2",
+      transport: "cerase_app",
       allowed_users: ["U2"],
       cwd: "/home/agent/elsewhere",
       mode: "maintainer",
@@ -224,6 +226,11 @@ describe("diffConfigs", () => {
       const d = diffConfigs(cfg([before]), cfg([{ ...before, [field]: after[field] }]));
       expect(d.modified, field).toHaveLength(1);
     }
+  });
+
+  it("takes a transport left out for the assistant's own app", () => {
+    const own = { ...baseAgent("a"), transport: "own_app" as const };
+    expect(diffConfigs(cfg([baseAgent("a")]), cfg([own])).modified).toEqual([]);
   });
 
   it("works on empty configs (zero → zero)", () => {

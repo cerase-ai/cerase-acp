@@ -315,6 +315,11 @@ describe("a notice's reference, as the control-plane hands it back", () => {
       chatId: "42",
       messageId: 7,
     });
+    expect(parseNoticeRef({ channel: "telegram", route: "r1", message: "sealed" })).toEqual({
+      channel: "telegram",
+      route: "r1",
+      message: "sealed",
+    });
     expect(parseNoticeRef({ channel: "workspace_chat", name: "spaces/A/messages/B" })).toEqual({
       channel: "workspace_chat",
       name: "spaces/A/messages/B",

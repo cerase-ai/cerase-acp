@@ -51,6 +51,7 @@ import {
 } from "./platform-notices.js";
 import { grantReachableHosts } from "./reachable-hosts.js";
 import { fetchRecentConversation } from "./recent-conversation.js";
+import { chatLink, RelayChats } from "./relay/chats.js";
 import { type RelayLink, startRelayLink } from "./relay/link.js";
 import { SessionManager } from "./session-manager.js";
 import { fetchSessionSummary, postSessionSummary } from "./session-summary.js";
@@ -294,24 +295,30 @@ export interface RunBridgeHandle {
 
 export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle> {
   const { config, bridgeE2eTest } = opts;
-  const createAdapter = opts.createAdapter ?? createChatAdapter;
 
   // The state directory the image sets, where the bridge keeps what it needs
   // across a restart of its own. Unset outside the image, which keeps all of
   // it in memory.
   const stateDir = process.env.CERASE_ACP_STATE_DIR;
   let relayLink: RelayLink | undefined;
+  let relayChats: RelayChats | undefined;
   if (stateDir) {
     try {
       relayLink = startRelayLink({
         dir: process.env.CERASE_RELAY_DIR ?? "/etc/cerase-relay",
         stateDir,
+        onMessage: (route) => relayChats?.arrived(route),
         log: logger,
       });
+      relayChats = new RelayChats(chatLink(relayLink));
+      relayChats.configure(config.agents, config.cerase_app_people ?? []);
     } catch (err) {
       logger.error({ err }, "relay link failed to start");
     }
   }
+  const createAdapter =
+    opts.createAdapter ??
+    ((agent: AgentConfig, dispatcher: Dispatcher) => createChatAdapter(agent, dispatcher, relayChats));
   const sessionManager = new SessionManager(config, undefined, { stateDir });
   // Messages that arrive while the bridge stops, kept for the next one.
   const pendingMessages = new PendingMessages(stateDir);
@@ -1349,6 +1356,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
     sessionManager.applySession(nextConfig.session);
     config.locale = nextConfig.locale;
     config.internal_bearer = nextConfig.internal_bearer;
+    relayChats?.configure(nextConfig.agents, nextConfig.cerase_app_people ?? []);
     const diff = diffConfigs(currentSnapshot, nextConfig);
     if (diff.added.length === 0 && diff.removed.length === 0 && diff.modified.length === 0) {
       await startRefusedAgain();

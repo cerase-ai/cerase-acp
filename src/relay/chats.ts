@@ -1,0 +1,135 @@
+// The chats of this box that travel on a Cerase app. Each route belongs to one
+// assistant and one person, and is the person's id on that chat: the vendor's
+// own ids stay on the relay.
+//
+// A message waits in the inbox until the assistant it belongs to has started
+// and the configuration names its route, so a bridge that stopped after it
+// took the message still answers it.
+
+import type { AgentConfig, CeraseAppPerson } from "../config.js";
+import { makeLogger } from "../logger.js";
+import type { RelayClient } from "./client.js";
+import type { Inbox, InboxEvent } from "./inbox.js";
+
+const logger = makeLogger("cerase-acp.relay.chats");
+
+const CHOOSE_TOPIC = {
+  it: "Scrivi nell'argomento del tuo assistente: ognuno ha il suo, e qui non legge nessuno.",
+  en: "Write in your assistant's topic: each one has its own, and nobody reads here.",
+} as const;
+
+/** What the chats need of the relay link. */
+export interface ChatLink {
+  op(route: string, kind: string, args: Record<string, unknown>): Promise<unknown>;
+  connected(): boolean;
+  inbox(): Inbox | null;
+}
+
+export interface ChatMessage {
+  /** The route the person is written to on. */
+  route: string;
+  text: string;
+  sentAt: number;
+  files: Array<Record<string, unknown>>;
+}
+
+type Listener = (message: ChatMessage) => void;
+
+export class RelayChats {
+  private owners = new Map<string, string>();
+  private people = new Map<string, CeraseAppPerson>();
+  private readonly listeners = new Map<string, Listener>();
+  private readonly draining = new Map<string, Promise<void>>();
+
+  constructor(private readonly link: ChatLink) {}
+
+  op(route: string, kind: string, args: Record<string, unknown>): Promise<unknown> {
+    return this.link.op(route, kind, args);
+  }
+
+  connected(): boolean {
+    return this.link.connected();
+  }
+
+  /** Take the routes of a configuration, and hand over what was waiting for them. */
+  configure(agents: AgentConfig[], people: CeraseAppPerson[]): void {
+    this.owners = new Map(
+      agents
+        .filter((agent) => agent.transport === "cerase_app")
+        .flatMap((agent) => agent.allowed_users.map((route) => [route, agent.id] as const)),
+    );
+    this.people = new Map(people.map((person) => [person.route, person]));
+    this.drainAll();
+  }
+
+  /** Listen for one assistant's messages until the returned function is called. */
+  attach(agentId: string, listener: Listener): () => void {
+    this.listeners.set(agentId, listener);
+    this.drainAll();
+    return () => {
+      if (this.listeners.get(agentId) === listener) this.listeners.delete(agentId);
+    };
+  }
+
+  /** A message was kept for this route. */
+  arrived(route: string): Promise<void> {
+    const run = (this.draining.get(route) ?? Promise.resolve())
+      .then(() => this.drain(route))
+      .catch((err: unknown) => {
+        logger.error({ route, reason: err instanceof Error ? err.message : String(err) }, "a kept message stays kept");
+      });
+    this.draining.set(route, run);
+    void run.then(() => {
+      if (this.draining.get(route) === run) this.draining.delete(route);
+    });
+    return run;
+  }
+
+  private drainAll(): void {
+    for (const route of this.link.inbox()?.routesWaiting() ?? []) void this.arrived(route);
+  }
+
+  private async drain(route: string): Promise<void> {
+    const inbox = this.link.inbox();
+    if (!inbox) return;
+    for (let event = inbox.next(route); event !== null; event = inbox.next(route)) {
+      const person = this.people.get(route);
+      if (person && person.assistant_route === undefined) {
+        await inbox.started(event);
+        // Not waited for: the answer goes when a copy of the relay is there to take it.
+        this.op(route, "send", { text: CHOOSE_TOPIC[person.language === "it" ? "it" : "en"] }).catch((err: unknown) =>
+          logger.warn(
+            { route, reason: err instanceof Error ? err.message : String(err) },
+            "the person was not told to choose a topic",
+          ),
+        );
+        continue;
+      }
+      const target = person?.assistant_route ?? route;
+      const listener = this.listeners.get(this.owners.get(target) ?? "");
+      if (!listener) return;
+      await inbox.started(event);
+      listener(messageOf(target, event));
+    }
+  }
+}
+
+function messageOf(route: string, event: InboxEvent): ChatMessage {
+  const payload = (event.payload ?? {}) as { text?: unknown; files?: unknown };
+  return {
+    route,
+    text: typeof payload.text === "string" ? payload.text : "",
+    sentAt: typeof event.sent_at === "number" ? event.sent_at : Date.now(),
+    files: Array.isArray(payload.files) ? (payload.files as Array<Record<string, unknown>>) : [],
+  };
+}
+
+/** The chats of the bridge's relay link, whose client changes with its configuration. */
+export function chatLink(link: { client(): RelayClient | null; inbox(): Inbox | null }): ChatLink {
+  return {
+    op: (route, kind, args) =>
+      link.client()?.op(route, kind, args) ?? Promise.reject(new Error("this box is not connected to a relay")),
+    connected: () => (link.client()?.copyConnected().length ?? 0) > 0,
+    inbox: () => link.inbox(),
+  };
+}

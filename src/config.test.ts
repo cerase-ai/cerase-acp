@@ -538,3 +538,45 @@ session:
     expect(Object.keys(agent).filter((k) => k.startsWith("workspace_chat"))).toEqual([]);
   });
 });
+
+describe("an assistant on the Cerase app", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "bridge-config-cerase-app-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function load(channel: string, extra = "") {
+    const path = join(dir, "agents.yaml");
+    writeFileSync(
+      path,
+      `
+agents:
+  - id: a
+    channel: ${channel}
+    transport: cerase_app
+    allowed_users: ["route-1"]
+    spawn: { command: docker, args: [] }
+session:
+  idle_timeout_minutes: 60
+  max_concurrent: 16
+${extra}`,
+    );
+    return loadConfig(path, {});
+  }
+
+  it("needs no token on Telegram, and carries the people's chats", () => {
+    const config = load(
+      "telegram",
+      "cerase_app_people:\n  - { route: base-1, assistant_route: route-1, language: it }\n",
+    );
+    expect(config.agents[0]).toMatchObject({ transport: "cerase_app" });
+    expect(config.cerase_app_people).toEqual([{ route: "base-1", assistant_route: "route-1", language: "it" }]);
+  });
+
+  it("is refused on a channel the relay does not carry", () => {
+    expect(() => load("discord")).toThrow(/cerase_app/);
+  });
+});

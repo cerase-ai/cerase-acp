@@ -77,6 +77,7 @@ function classifyMutation(prev: AgentConfig, next: AgentConfig): ModifiedClassif
     // to any of them.
     prev.channel !== next.channel ||
     prev.bot_token !== next.bot_token ||
+    (prev.transport ?? "own_app") !== (next.transport ?? "own_app") ||
     prev.slack_app_token !== next.slack_app_token ||
     prev.cwd !== next.cwd ||
     // The mode is chosen once per session, at the handshake. A live session

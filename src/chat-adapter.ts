@@ -14,6 +14,7 @@ import type { AgentConfig } from "./config.js";
 import type { Dispatcher } from "./dispatcher.js";
 import type { NoticeRef, PlatformNotice } from "./platform-notice.js";
 import type { ReachabilitySnapshot } from "./reachability.js";
+import type { RelayChats } from "./relay/chats.js";
 import type { TeamsApp } from "./teams-connector.js";
 import type { SupportedLang } from "./turn-meta.js";
 
@@ -268,13 +269,22 @@ export interface OutgoingFile {
  * adapter — bridge.ts calls `adapter.start()` separately so it can
  * group failures and apply the test-mode resilience contract.
  */
-export async function createChatAdapter(agent: AgentConfig, dispatcher: Dispatcher): Promise<ChatAdapter> {
+export async function createChatAdapter(
+  agent: AgentConfig,
+  dispatcher: Dispatcher,
+  relayChats?: RelayChats,
+): Promise<ChatAdapter> {
   switch (agent.channel) {
     case "discord": {
       const { createDiscordAdapter } = await import("./discord-adapter.js");
       return createDiscordAdapter(agent, dispatcher);
     }
     case "telegram": {
+      if (agent.transport === "cerase_app") {
+        if (!relayChats) throw new Error(`agent "${agent.id}" is on the Cerase app and this bridge has no relay link`);
+        const { createTelegramRelayAdapter } = await import("./telegram-relay-adapter.js");
+        return createTelegramRelayAdapter(agent, dispatcher, relayChats);
+      }
       const { createTelegramAdapter } = await import("./telegram-adapter.js");
       return createTelegramAdapter(agent, dispatcher);
     }

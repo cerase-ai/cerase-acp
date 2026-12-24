@@ -92,6 +92,10 @@ const AgentSchema = z
     channel: ChatChannelSchema.default("discord"),
     bot_token: z.string().optional(),
     slack_app_token: z.string().optional(),
+    // Whose app carries the assistant's chat: its own bot, or the one app
+    // Cerase keeps on the relay. With `cerase_app` there is no token, and
+    // `allowed_users` holds the relay's routes, one for each person.
+    transport: z.enum(["own_app", "cerase_app"]).optional(),
     allowed_users: z.array(z.string().min(1)),
     // Working directory advertised to the ACP child via `session/new`.
     // MUST be a path that exists INSIDE the agent container — passing
@@ -146,12 +150,21 @@ const AgentSchema = z
         });
       }
     };
+    if (agent.transport === "cerase_app" && agent.channel !== "telegram") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["transport"],
+        message: `transport='cerase_app' is not available on channel='${agent.channel}'`,
+      });
+    }
     switch (agent.channel) {
       case "discord":
         need("bot_token", "channel='discord' requires bot_token (Discord bot token)");
         break;
       case "telegram":
-        need("bot_token", "channel='telegram' requires bot_token (BotFather token)");
+        if (agent.transport !== "cerase_app") {
+          need("bot_token", "channel='telegram' requires bot_token (BotFather token)");
+        }
         break;
       case "slack":
         need("bot_token", "channel='slack' requires bot_token (xoxb-… bot token)");
@@ -185,8 +198,18 @@ const SessionSchema = z.object({
   turn_ceiling_minutes: z.number().int().positive().optional(),
 });
 
+// A person's chat with the Cerase bot outside any topic. With one assistant,
+// what they write there is for it; with more, the bot asks them to choose.
+const CeraseAppPersonSchema = z.object({
+  route: z.string().min(1),
+  assistant_route: z.string().min(1).optional(),
+  language: z.string().optional(),
+});
+export type CeraseAppPerson = z.infer<typeof CeraseAppPersonSchema>;
+
 const BridgeConfigSchema = z
   .object({
+    cerase_app_people: z.array(CeraseAppPersonSchema).optional(),
     // Zero agents is a valid state: the bridge starts idle and the reload
     // brings agents in as they are added. The appliance renders `agents: []`
     // when it has no agents to render (RegenAgentsYaml), and the bridge must
