@@ -1224,6 +1224,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
       getAgentStatus,
       getSessionLimits: () => sessionManager.sessionLimits(),
       getRelayStatus: () => relayLink?.status() ?? { configured: false, copies: [] },
+      relayChats,
       // Gate inject on the agent's allowlist (unknown agent → reject).
       isAllowed: (agentId, userId) => {
         try {

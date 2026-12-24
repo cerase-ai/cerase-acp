@@ -9,6 +9,9 @@
 //     Authorization: Bearer <CERASE_ACP_INTERNAL_SECRET>
 //     { agent_id, user_id, session_id }  → 401 · 400 · 403 · 404 · 409 · 202
 //
+//   POST /internal/relay/op
+//     { kind, args?, route? }: linking a chat and its topics (relay/console-ops.ts)
+//
 // The summarise route asks the bridge to summarise a person's idle session. It
 // is refused beside a turn of that conversation, or beside a message of it
 // still being prepared, because only the bridge sees a turn before its message
@@ -60,6 +63,7 @@ import { makeLogger } from "./logger.js";
 import { isNoSharedServer } from "./no-shared-server.js";
 import { NoteCoalescer } from "./note-coalescer.js";
 import { parseNoticeRef, parsePlatformNotice } from "./platform-notice.js";
+import { type ConsoleRelay, consoleRelayOp } from "./relay/console-ops.js";
 import type { RelayStatus } from "./relay/link.js";
 
 const logger = makeLogger("cerase-acp.internal-server");
@@ -229,6 +233,8 @@ export interface InternalServerOptions {
    * `GET /internal/status`.
    */
   getRelayStatus?: () => RelayStatus;
+  /** The box's connection to the relay, for `POST /internal/relay/op`. Absent: this box has none. */
+  relayChats?: ConsoleRelay;
   /**
    * Gate the inject endpoint on the agent's allowlist.
    * Without it, an internal-secret holder could deliver arbitrary text to
@@ -521,6 +527,16 @@ async function handleRequest(
       return;
     }
     await closeNotice(opts.dispatcher, await readJsonBody(req), res);
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/internal/relay/op") {
+    if (!authorized) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+    const answer = await consoleRelayOp(opts.relayChats, await readJsonBody(req));
+    sendJson(res, answer.status, answer.body);
     return;
   }
 
