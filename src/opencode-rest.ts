@@ -328,9 +328,7 @@ export const defaultFetcher: CanonicalFetcher = execFetcher();
  * - `stranded`: a marker waits and nothing is writing its summary.
  */
 export type SummaryState =
-  | { kind: "settled" }
-  | { kind: "writing"; messageId: string | null }
-  | { kind: "stranded"; markerId: string };
+  { kind: "settled" } | { kind: "writing"; messageId: string | null } | { kind: "stranded"; markerId: string };
 
 interface RestMessage {
   info?: {

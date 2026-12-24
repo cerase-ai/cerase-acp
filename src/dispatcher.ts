@@ -492,8 +492,7 @@ interface PreparedPrompt {
  * or it was accepted and the write to wait on was started.
  */
 export type SummaryRequest =
-  | { accepted: false; reason: "unknown_session" | "busy" }
-  | { accepted: true; written: Promise<void> };
+  { accepted: false; reason: "unknown_session" | "busy" } | { accepted: true; written: Promise<void> };
 
 export class Dispatcher {
   // Per conversation, the end of the turns being held through a restart. A
