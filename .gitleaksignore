@@ -14,3 +14,9 @@
 # zero-entropy id, so the line cannot fire again; this entry covers only the
 # commit that already shipped.
 bcbbc1fdb677e05183bd635ec7073c83bdf8e3c7:src/__tests__/fake-google.ts:generic-api-key:40
+
+# src/relay/telegram.test.ts and src/relay/channels.test.ts plant invented
+# values («PLANTED_…») so a case can assert that none of them reaches a log or
+# an answer. They open nothing. Only the two commits that added them.
+1f75f8596348a4c93466bc67e63ba39681d39659:src/relay/telegram.test.ts:generic-api-key:17
+45a339f18687110adccce42f1d8acc0f6bed4cdf:src/relay/channels.test.ts:generic-api-key:583
