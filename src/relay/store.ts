@@ -131,6 +131,9 @@ const MIGRATIONS: string[] = [
     ADD COLUMN chat_seal text,
     ADD COLUMN name_seal text;
   `,
+  `
+  ALTER TABLE link_codes ADD COLUMN grant_seal text;
+  `,
 ];
 
 function hashOf(code: string): string {
@@ -508,15 +511,94 @@ export class RouteStore implements KeyDirectory, RouteTable {
     return result.rows[0] ?? null;
   }
 
-  async answerLink(channel: string, link: string, chat: string, name: string): Promise<{ language: string } | null> {
+  /** The link this chat has open, with the name it answered with, if it has. */
+  async openedLink(
+    channel: string,
+    link: string,
+    chat: string,
+  ): Promise<{ machine: string; language: string; name: string | null } | null> {
+    const result = await this.query<{ machine: string; language: string; name_seal: string | null }>(
+      `SELECT machine, language, name_seal FROM link_codes
+       WHERE link = $1 AND channel = $2 AND chat_lookup = $3 AND expires_at > now()`,
+      [link, channel, this.chatLookup(channel, chat)],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    const name = row.name_seal === null ? null : this.vault.unseal(row.name_seal, ["link_codes", link, "name"]);
+    return { machine: row.machine, language: row.language, name };
+  }
+
+  /** Keep the name the chat answered with, and what a workspace granted, which waits here for its machine. */
+  async answerLink(
+    channel: string,
+    link: string,
+    chat: string,
+    name: string,
+    grant?: Record<string, string>,
+  ): Promise<{ language: string } | null> {
     const result = await this.query<{ language: string }>(
       `UPDATE link_codes
-       SET name_seal = $1
+       SET name_seal = $1, grant_seal = $5
        WHERE link = $2 AND channel = $3 AND chat_lookup = $4 AND expires_at > now()
        RETURNING language`,
-      [this.vault.seal(name, ["link_codes", link, "name"]), link, channel, this.chatLookup(channel, chat)],
+      [
+        this.vault.seal(name, ["link_codes", link, "name"]),
+        link,
+        channel,
+        this.chatLookup(channel, chat),
+        grant ? this.vault.seal(JSON.stringify(grant), ["link_codes", link, "grant"]) : null,
+      ],
     );
     return result.rows[0] ?? null;
+  }
+
+  /**
+   * Bind the workspace a link was answered with and give what it granted, or null when the link is not about a
+   * workspace. The link stays until it is dropped or expires, so a machine that missed the answer asks again.
+   */
+  async finishWorkspace(machine: string, link: string): Promise<Record<string, string> | null> {
+    const result = await this.query<{ channel: string; grant_seal: string | null }>(
+      "SELECT channel, grant_seal FROM link_codes WHERE link = $1 AND machine = $2 AND expires_at > now()",
+      [link, machine],
+    );
+    const row = result.rows[0];
+    if (!row || row.grant_seal === null) return null;
+    const opened = this.vault.unseal(row.grant_seal, ["link_codes", link, "grant"]);
+    if (opened === null) throw new StoreError("invalid_link");
+    const grant = JSON.parse(opened) as Record<string, string>;
+    await this.bindWorkspace({ channel: row.channel, workspace: grant.workspace!, machine });
+    return grant;
+  }
+
+  async workspaceMachine(channel: string, workspace: string): Promise<string | null> {
+    const result = await this.query<{ machine: string }>(
+      "SELECT machine FROM workspaces WHERE channel = $1 AND lookup = $2",
+      [channel, this.vault.lookup([workspace])],
+    );
+    return result.rows[0]?.machine ?? null;
+  }
+
+  /** Free a workspace this machine holds, and remove the routes in it. */
+  async leaveWorkspace(machine: string, channel: string, workspace: string): Promise<void> {
+    const removed = await this.mutate(async (client) => {
+      const result = await client.query("DELETE FROM workspaces WHERE channel = $1 AND lookup = $2 AND machine = $3", [
+        channel,
+        this.vault.lookup([workspace]),
+        machine,
+      ]);
+      if ((result.rowCount ?? 0) === 0) throw new StoreError("unknown_route");
+      const inside = [...this.memory.routes.values()].filter(
+        (route) => route.machine === machine && route.channel === channel && route.address.workspace === workspace,
+      );
+      await client.query("DELETE FROM routes WHERE route = ANY($1)", [inside.map((route) => route.route)]);
+      return inside;
+    });
+    const next = this.cloneMemory();
+    for (const route of removed) {
+      next.routes.delete(route.route);
+      next.routeByAddress.delete(this.addressLookup(route.address));
+    }
+    this.applyMemory(next);
   }
 
   async refuseLink(channel: string, link: string, chat: string): Promise<{ language: string } | null> {

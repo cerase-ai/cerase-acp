@@ -167,7 +167,7 @@ describe("linking a Telegram chat to a person", () => {
 
   it.each([
     [{}],
-    [{ channel: "slack", person: "ada", language: "it" }],
+    [{ channel: "discord", person: "ada", language: "it" }],
     [{ channel: "telegram", person: "", language: "it" }],
     [{ channel: "telegram", person: "x".repeat(200), language: "it" }],
   ])("refuses to start from %j", async (args) => {

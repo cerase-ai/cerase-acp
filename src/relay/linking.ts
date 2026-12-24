@@ -53,6 +53,8 @@ export interface LinkStore {
   refuseLink(channel: string, link: string, chat: string): Promise<{ language: string } | null>;
   linkState(machine: string, link: string): Promise<{ state: LinkState; name?: string }>;
   finishLink(machine: string, link: string): Promise<string>;
+  finishWorkspace(machine: string, link: string): Promise<Record<string, string> | null>;
+  leaveWorkspace(machine: string, channel: string, workspace: string): Promise<void>;
   dropLink(machine: string, link: string): Promise<void>;
 }
 
@@ -71,18 +73,26 @@ function reference(value: unknown): string {
   return value;
 }
 
-/** The machine's side: every `link.*` operation, which acts on no route. */
+/** The machine's side: every `link.*` and `workspace.*` operation, which acts on no route. */
 export function linkOperations(o: {
   store: LinkStore;
   bot: () => string | null;
+  /** The address of the page that links a Slack workspace, or null while the relay has no Slack app. */
+  slackPage?: () => string | null;
 }): (request: { machine: string; kind: string; args: Record<string, unknown> }) => Promise<unknown> {
   return async ({ machine, kind, args }) => {
     try {
       switch (kind) {
         case "link.start": {
-          if (args.channel !== "telegram") throw new VendorError("invalid");
           const person = reference(args.person);
           const language = reference(args.language);
+          if (args.channel === "slack") {
+            const page = o.slackPage?.() ?? null;
+            if (page === null) throw new VendorError("not_configured");
+            const started = await o.store.startLink({ machine, person, channel: "slack", language });
+            return { link: started.link, url: `${page}?code=${started.code}`, expires_at: started.expiresAt };
+          }
+          if (args.channel !== "telegram") throw new VendorError("invalid");
           const bot = o.bot();
           if (bot === null) throw new VendorError("not_configured");
           const started = await o.store.startLink({ machine, person, channel: "telegram", language });
@@ -94,16 +104,24 @@ export function linkOperations(o: {
         }
         case "link.state":
           return await o.store.linkState(machine, reference(args.link));
-        case "link.finish":
-          return { route: await o.store.finishLink(machine, reference(args.link)) };
+        case "link.finish": {
+          const link = reference(args.link);
+          return (await o.store.finishWorkspace(machine, link)) ?? { route: await o.store.finishLink(machine, link) };
+        }
         case "link.drop":
           await o.store.dropLink(machine, reference(args.link));
+          return {};
+        case "workspace.leave":
+          if (args.channel !== "slack") throw new VendorError("invalid");
+          await o.store.leaveWorkspace(machine, "slack", reference(args.workspace));
           return {};
         default:
           throw new VendorError("unknown_kind");
       }
     } catch (error) {
-      if (error instanceof StoreError) throw new VendorError(error.code);
+      if (error instanceof StoreError) {
+        throw new VendorError(error.code === "unknown_route" ? "route_refused" : error.code);
+      }
       throw error;
     }
   };

@@ -12,6 +12,7 @@ import { linkOperations, telegramLinking } from "./linking.js";
 import { RelayServer, type RelayTimings, VendorError } from "./server.js";
 import type { RelaySettings } from "./settings.js";
 import { slackWebhook } from "./slack.js";
+import { SLACK_LINK_PATH, type SlackApp, slackAppIsKnown, slackInstall } from "./slack-install.js";
 import { RouteStore, StoreError } from "./store.js";
 import { secretMatches, telegramAdmin, telegramApi, telegramWebhook } from "./telegram.js";
 import { Vault } from "./vault.js";
@@ -30,6 +31,7 @@ export interface StartRelayOptions {
   reloadMs?: number;
   log?: Logger;
   telegramBaseUrl?: string;
+  slackBaseUrl?: string;
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -39,6 +41,11 @@ const FILE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_RELOAD_MS = 20_000;
 const ADMIN_PREFIX = "Bearer ";
 const TELEGRAM_TOKEN_PATTERN = /^[0-9]{5,20}:[A-Za-z0-9_-]{30,100}$/;
+const SLACK_APP_PATTERNS: Record<string, RegExp> = {
+  client_id: /^[0-9]{5,20}\.[0-9]{5,20}$/,
+  client_secret: /^[0-9a-f]{32}$/,
+  signing_secret: /^[0-9a-f]{32}$/,
+};
 const PACER_CALLS_PER_SECOND = 25;
 const PACER_SHARE = 0.5;
 const PACER_MAX_WAITING = 200;
@@ -296,6 +303,12 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       ...(options.telegramBaseUrl !== undefined ? { baseUrl: options.telegramBaseUrl } : {}),
     });
     const apis: Record<string, ChannelApi> = { telegram: defaultTelegramApi, ...(options.apis ?? {}) };
+    const slackApp = (): SlackApp | null => {
+      const found = store.channel("slack");
+      return found?.client_id && found.client_secret
+        ? { clientId: found.client_id, clientSecret: found.client_secret }
+        : null;
+    };
     const currentRelay = new RelayServer({
       copy: settings.copy,
       directory: store,
@@ -304,7 +317,12 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         store,
         vault,
         apis,
-        link: linkOperations({ store, bot: () => store.channel("telegram")?.bot ?? null }),
+        link: linkOperations({
+          store,
+          bot: () => store.channel("telegram")?.bot ?? null,
+          slackPage: () =>
+            slackApp() === null || !settings.publicUrl ? null : `${settings.publicUrl}${SLACK_LINK_PATH}`,
+        }),
       }),
       timings: options.timings,
       pacer: {
@@ -368,6 +386,14 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       log,
     });
 
+    const slackPages = slackInstall({
+      store,
+      app: slackApp,
+      publicUrl: settings.publicUrl ?? null,
+      baseUrl: options.slackBaseUrl,
+      log,
+    });
+
     store.onRemoved((machine, keyId) => {
       if (keyId === null) {
         cacheVersion += 1;
@@ -385,14 +411,15 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
     });
 
     async function handlePublic(req: IncomingMessage, res: ServerResponse): Promise<void> {
-      let pathname: string;
+      let url: URL;
       try {
-        pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        url = new URL(req.url ?? "/", "http://localhost");
       } catch {
         req.resume();
         sendJson(res, 400, { error: "invalid" });
         return;
       }
+      const { pathname } = url;
       if (pathname === "/healthz") {
         if (req.method !== "GET") req.resume();
         if (draining) sendJson(res, 503, { status: "draining" });
@@ -478,7 +505,59 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         return;
       }
       req.resume();
-      sendEmpty(res, 404);
+      const page =
+        req.method === "GET" ? await slackPages.handle(pathname, url.searchParams, req.headers.cookie) : null;
+      if (page === null) {
+        sendEmpty(res, 404);
+        return;
+      }
+      res.writeHead(page.status, page.headers);
+      res.end(page.html);
+    }
+
+    async function handleSlackApp(method: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+      if (method === "DELETE") {
+        const known = store.channel("slack") !== null;
+        if (known) await store.dropChannel("slack");
+        if (known) sendEmpty(res, 204);
+        else sendJson(res, 404, { error: "unknown_channel" });
+        return;
+      }
+      const read = await readJsonObject(req);
+      if (!read.ok) {
+        sendJson(res, read.status, { error: read.status === 413 ? "too_large" : "invalid" });
+        return;
+      }
+      const names = Object.keys(SLACK_APP_PATTERNS);
+      const given = Object.entries(read.value).filter(
+        (entry): entry is [string, string] =>
+          typeof entry[1] === "string" && (SLACK_APP_PATTERNS[entry[0]]?.test(entry[1]) ?? false),
+      );
+      if (given.length !== names.length || Object.keys(read.value).length !== names.length) {
+        sendJson(res, 400, { error: "invalid" });
+        return;
+      }
+      if (!settings.publicUrl) {
+        sendJson(res, 409, { error: "no_public_url" });
+        return;
+      }
+      const app = Object.fromEntries(given);
+      try {
+        const known = await slackAppIsKnown(
+          { clientId: app.client_id!, clientSecret: app.client_secret! },
+          settings.publicUrl,
+          options.slackBaseUrl,
+        );
+        if (!known) {
+          sendJson(res, 400, { error: "refused" });
+          return;
+        }
+      } catch {
+        sendJson(res, 502, { error: "vendor_unavailable" });
+        return;
+      }
+      await store.setChannel("slack", app);
+      sendJson(res, 200, { channel: "slack" });
     }
 
     async function handleAdmin(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -646,6 +725,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
             if (typeof telegram.bot === "string") entry.bot = telegram.bot;
             list.push(entry);
           }
+          if (store.channel("slack") !== null) list.push({ channel: "slack" });
           sendJson(res, 200, list);
           return;
         }
@@ -663,6 +743,16 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
 
       if (segments.length === 2 && segments[0] === "channels") {
         const channel = segments[1]!;
+        if (channel === "slack" && (method === "PUT" || method === "DELETE")) {
+          try {
+            await handleSlackApp(method, req, res);
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+          }
+          return;
+        }
         if (channel !== "telegram") {
           req.resume();
           sendJson(res, 404, { error: "unknown_channel" });

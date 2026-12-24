@@ -150,7 +150,7 @@ export function guardedVendor(o: {
 }): RelayVendor {
   return {
     async perform(request, signal): Promise<unknown> {
-      if (request.kind.startsWith("link.")) {
+      if (request.kind.startsWith("link.") || request.kind.startsWith("workspace.")) {
         if (!o.link) throw new VendorError("unknown_kind");
         return o.link(request);
       }

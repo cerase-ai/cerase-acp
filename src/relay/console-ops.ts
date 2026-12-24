@@ -1,6 +1,7 @@
 // What the console may ask of the relay through the bridge, which holds the
-// box's only connection to it: linking a person's chat, and the topics of
-// their assistants. Messages are not among them, they go through the adapters.
+// box's only connection to it: linking a person's chat or the company's
+// workspace, and the topics of their assistants. Messages are not among them,
+// they go through the adapters.
 //
 //   POST /internal/relay/op  { kind, args?, route? }
 //     → 200 { result } · 400 · 409 { error: <the relay's code> } · 503 not_connected · 504 timeout
@@ -19,6 +20,7 @@ const KINDS = new Set([
   "topic.rename",
   "topic.close",
   "unlink",
+  "workspace.leave",
 ]);
 
 const TIMEOUT_MS = 12_000;

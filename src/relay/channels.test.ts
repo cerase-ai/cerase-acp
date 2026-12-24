@@ -495,7 +495,7 @@ describe("relay channels store", () => {
     cleanups.push(() => store.close());
 
     const versions = await pg.query<{ version: number }>("SELECT version FROM schema_version ORDER BY version");
-    expect(versions.map((row) => row.version)).toEqual([1, 2, 3]);
+    expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4]);
     const columns = await pg.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
        WHERE table_schema = 'public' AND table_name = 'channels' ORDER BY ordinal_position`,
@@ -928,7 +928,7 @@ describe("relay channels administration port", () => {
     expect(await expectJson(await adminDelete(app, adminToken, "/channels/telegram"), 404)).toEqual({
       error: "unknown_channel",
     });
-    for (const path of ["/channels/slack", "/channels/whatsapp"]) {
+    for (const path of ["/channels/discord", "/channels/whatsapp"]) {
       expect(await expectJson(await adminPut(app, adminToken, path, { token: TELEGRAM_TOKEN }), 404)).toEqual({
         error: "unknown_channel",
       });

@@ -511,8 +511,8 @@ export class RelayServer {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "closing" } });
       return;
     }
-    // A link operation acts for the machine itself: the person has no route yet.
-    const linking = frame.kind.startsWith("link.");
+    // These act for the machine itself: a person has no route yet, and a workspace is no chat.
+    const linking = frame.kind.startsWith("link.") || frame.kind.startsWith("workspace.");
     if (!linking && this.routes.machineOf(frame.route) !== machine) {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "route_refused" } });
       return;
