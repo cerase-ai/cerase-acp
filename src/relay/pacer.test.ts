@@ -728,4 +728,64 @@ describe("Pacer", () => {
     expect(kept.machines.size).toBe(0);
     pacer.stop();
   });
+
+  it("counts an hour of calls, their peak, the vendor's limits, the refusals and the longest wait", async () => {
+    const pacer = makePacer({ callsPerSecond: 2, share: () => 0.5, maxWaitingPerMachine: 2 });
+    expect(pacer.usage()).toEqual({
+      limit_per_second: 1,
+      calls: 0,
+      peak_per_second: 0,
+      limited: 0,
+      refused: 0,
+      longest_wait_ms: 0,
+    });
+
+    const settled = [
+      settle(runJob(pacer, { chat: "a" })),
+      settle(runJob(pacer, { chat: "b" })),
+      settle(runJob(pacer, { chat: "c" })),
+      settle(runJob(pacer, { chat: "d" })),
+    ];
+    await vi.advanceTimersByTimeAsync(2000);
+    await Promise.all(settled);
+
+    expect(pacer.usage()).toEqual({
+      limit_per_second: 1,
+      calls: 3,
+      peak_per_second: 1,
+      limited: 0,
+      refused: 1,
+      longest_wait_ms: 2000,
+    });
+    pacer.stop();
+  });
+
+  it("counts each limit the vendor imposes, and each retry as a call", async () => {
+    const pacer = makePacer({ share: () => 1 });
+    let attempts = 0;
+    const settled = settle(
+      runJob(pacer, {
+        perform: async () => {
+          attempts += 1;
+          if (attempts < 3) throw rateLimited("chat");
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(7000);
+    await settled;
+
+    expect(pacer.usage()).toMatchObject({ calls: 3, limited: 2, longest_wait_ms: 0 });
+    pacer.stop();
+  });
+
+  it("forgets what is older than an hour", async () => {
+    const pacer = makePacer();
+    await runJob(pacer);
+    await vi.advanceTimersByTimeAsync(59 * 60_000);
+    expect(pacer.usage().calls).toBe(1);
+    await runJob(pacer);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(pacer.usage()).toMatchObject({ calls: 1, peak_per_second: 1 });
+    pacer.stop();
+  });
 });

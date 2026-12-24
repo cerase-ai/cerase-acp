@@ -8,7 +8,7 @@ import type { Logger } from "pino";
 import { WebSocket, WebSocketServer } from "ws";
 import { makeLogger } from "../logger.js";
 import { makeMachineKey, verifyProof } from "./handshake.js";
-import { Pacer, PacerBusyError, PacerDroppedError, type Priority } from "./pacer.js";
+import { Pacer, PacerBusyError, PacerDroppedError, type PacerUsage, type Priority } from "./pacer.js";
 import {
   type AckFrame,
   type DoneError,
@@ -279,6 +279,11 @@ export class RelayServer {
     if (!conn) return;
     if (keyId !== undefined && conn.keyId !== keyId) return;
     this.closeConnection(conn, 4401, AUTH_REASON);
+  }
+
+  /** Null on a relay that paces nothing. */
+  usage(): PacerUsage | null {
+    return this.pacer?.usage() ?? null;
   }
 
   lastSeen(machine: string): number | null {

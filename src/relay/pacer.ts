@@ -18,6 +18,18 @@ export interface PacerJob {
   onQueued?: () => void;
 }
 
+/** The last hour of this copy's calls, beside the rate it holds itself to. */
+export interface PacerUsage {
+  limit_per_second: number;
+  calls: number;
+  peak_per_second: number;
+  /** Calls the vendor answered with a wait. */
+  limited: number;
+  /** Calls refused because their machine had too many waiting. */
+  refused: number;
+  longest_wait_ms: number;
+}
+
 export class PacerBusyError extends Error {
   readonly code = "busy";
 
@@ -42,8 +54,20 @@ const TYPING_TTL_MS = 5000;
 const TOKEN_EPSILON = 1e-9;
 /** How often a rate of zero is read again: nothing else says it has grown. */
 const ZERO_RATE_CHECK_MS = 500;
+const MINUTE_MS = 60_000;
+const USAGE_MINUTES = 60;
+
+interface MinuteUsage {
+  minute: number;
+  calls: number;
+  peak: number;
+  limited: number;
+  refused: number;
+  longestWaitMs: number;
+}
 
 interface Job {
+  queuedAt: number;
   machine: string;
   chat: string;
   priority: Priority;
@@ -183,6 +207,8 @@ export class Pacer {
 
   private recentStarts: number[] = [];
   private peak = 0;
+  /** One entry per minute with a call in it, oldest first. */
+  private minutes: MinuteUsage[] = [];
   private stopped = false;
 
   constructor(options: PacerOptions) {
@@ -194,12 +220,16 @@ export class Pacer {
 
   run(job: PacerJob): Promise<unknown> {
     if (this.stopped) return Promise.reject(new PacerDroppedError());
-    if (!this.admit(this.machineState(job.machine))) return Promise.reject(new PacerBusyError());
+    if (!this.admit(this.machineState(job.machine))) {
+      this.thisMinute().refused += 1;
+      return Promise.reject(new PacerBusyError());
+    }
     // Read again: making room may have dropped the machine's last call, and
     // with it the machine's own state.
     const machine = this.machineState(job.machine);
     return new Promise<unknown>((resolve, reject) => {
       const internal: Job = {
+        queuedAt: Date.now(),
         machine: job.machine,
         chat: job.chat,
         priority: job.priority,
@@ -241,6 +271,26 @@ export class Pacer {
     const value = this.peak;
     this.peak = 0;
     return value;
+  }
+
+  usage(): PacerUsage {
+    this.forgetOldMinutes();
+    const total: PacerUsage = {
+      limit_per_second: this.currentRate(),
+      calls: 0,
+      peak_per_second: 0,
+      limited: 0,
+      refused: 0,
+      longest_wait_ms: 0,
+    };
+    for (const minute of this.minutes) {
+      total.calls += minute.calls;
+      total.peak_per_second = Math.max(total.peak_per_second, minute.peak);
+      total.limited += minute.limited;
+      total.refused += minute.refused;
+      total.longest_wait_ms = Math.max(total.longest_wait_ms, minute.longestWaitMs);
+    }
+    return total;
   }
 
   stop(): void {
@@ -472,7 +522,7 @@ export class Pacer {
     this.removeChatReadyAll(chat);
     this.moveMachineToBack(priority, machine);
     job.attempts += 1;
-    this.recordStart();
+    this.recordStart(job);
     let result: Promise<unknown>;
     try {
       result = Promise.resolve(job.perform());
@@ -509,6 +559,7 @@ export class Pacer {
       return;
     }
     const limited = rateLimitOf(error);
+    if (limited) this.thisMinute().limited += 1;
     if (limited && job.attempts < MAX_ATTEMPTS) {
       let queue = chat.queues.get(priority);
       if (!queue) {
@@ -592,13 +643,33 @@ export class Pacer {
     this.rateTimer = undefined;
   }
 
-  private recordStart(): void {
+  private thisMinute(): MinuteUsage {
+    const minute = Math.floor(Date.now() / MINUTE_MS);
+    const last = this.minutes.at(-1);
+    if (last && last.minute === minute) return last;
+    this.forgetOldMinutes();
+    const next = { minute, calls: 0, peak: 0, limited: 0, refused: 0, longestWaitMs: 0 };
+    this.minutes.push(next);
+    return next;
+  }
+
+  private forgetOldMinutes(): void {
+    const oldest = Math.floor(Date.now() / MINUTE_MS) - USAGE_MINUTES + 1;
+    this.minutes = this.minutes.filter((entry) => entry.minute >= oldest);
+  }
+
+  private recordStart(job: Job): void {
     const now = Date.now();
     this.recentStarts.push(now);
     while (this.recentStarts.length > 0 && now - (this.recentStarts[0] ?? now) >= 1000) {
       this.recentStarts.shift();
     }
     if (this.recentStarts.length > this.peak) this.peak = this.recentStarts.length;
+    const minute = this.thisMinute();
+    minute.calls += 1;
+    minute.peak = Math.max(minute.peak, this.recentStarts.length);
+    // A retry waits because the vendor said so, which is counted apart.
+    if (job.attempts === 1) minute.longestWaitMs = Math.max(minute.longestWaitMs, now - job.queuedAt);
   }
 
   private schedule(delayMs: number, run: () => void): NodeJS.Timeout {

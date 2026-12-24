@@ -573,6 +573,13 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         return;
       }
 
+      if (segments.length === 3 && segments[0] === "channels" && segments[2] === "usage" && method === "GET") {
+        // One pacer serves every channel, and Telegram is the only one so far.
+        if (segments[1] !== "telegram") sendJson(res, 404, { error: "unknown_channel" });
+        else sendJson(res, 200, currentRelay.usage());
+        return;
+      }
+
       if (segments.length === 2 && segments[0] === "channels") {
         const channel = segments[1]!;
         if (channel !== "telegram") {

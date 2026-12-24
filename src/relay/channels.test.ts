@@ -632,6 +632,7 @@ describe("relay channels administration port", () => {
     const badTokens: Array<string | null> = [null, wrongSameLength, token.slice(0, -1), `${token}x`];
     const requests: Array<{ method: string; path: string; body?: unknown }> = [
       { method: "GET", path: "/channels" },
+      { method: "GET", path: "/channels/telegram/usage" },
       { method: "PUT", path: "/channels/telegram", body: { token: TELEGRAM_TOKEN } },
       { method: "DELETE", path: "/channels/telegram" },
       { method: "PUT", path: "/channels/slack", body: { token: TELEGRAM_TOKEN } },
@@ -1226,6 +1227,15 @@ describe("relay telegram wiring", () => {
 
     const started = Date.now();
     await Promise.all(setup.routes.map((route) => client.op(route.route, "send", { text: "burst" })));
+    expect(await expectJson(await adminGet(app, settings.adminToken, "/channels/telegram/usage"), 200)).toMatchObject({
+      limit_per_second: 12.5,
+      calls: setup.routes.length,
+      limited: 0,
+      refused: 0,
+    });
+    expect(await expectJson(await adminGet(app, settings.adminToken, "/channels/slack/usage"), 404)).toEqual({
+      error: "unknown_channel",
+    });
     const elapsed = Date.now() - started;
     expect(fake.requests.filter((request) => request.path.endsWith("/sendMessage"))).toHaveLength(15);
     expect(elapsed).toBeGreaterThanOrEqual(800);
