@@ -7,6 +7,7 @@ export interface RelaySettings {
   adminPort: number;
   adminToken: string;
   databaseUrl: string;
+  publicUrl?: string | null;
   lookupKey: Buffer;
   sealKey: Buffer;
 }
@@ -53,6 +54,33 @@ function readPort(
     return null;
   }
   return value;
+}
+
+function readPublicUrl(env: Record<string, string | undefined>, add: (name: string) => void): string | null {
+  const raw = env.CERASE_RELAY_PUBLIC_URL;
+  if (raw === undefined) return null;
+  const text = raw.trim();
+  if (text.length === 0) return null;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    add("CERASE_RELAY_PUBLIC_URL");
+    return null;
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.hostname.length === 0 ||
+    url.username.length > 0 ||
+    url.password.length > 0 ||
+    url.search.length > 0 ||
+    url.hash.length > 0
+  ) {
+    add("CERASE_RELAY_PUBLIC_URL");
+    return null;
+  }
+  const path = url.pathname.replace(/\/+$/, "");
+  return `${url.protocol}//${url.host}${path}`;
 }
 
 export function readSettings(env: Record<string, string | undefined>): RelaySettings {
@@ -103,6 +131,7 @@ export function readSettings(env: Record<string, string | undefined>): RelaySett
 
   const port = readPort(env, "CERASE_RELAY_PORT", 7480, add);
   const adminPort = readPort(env, "CERASE_RELAY_ADMIN_PORT", 7481, add);
+  const publicUrl = readPublicUrl(env, add);
 
   if (lookupKey !== null && sealKey !== null && lookupKey.equals(sealKey)) {
     add("CERASE_RELAY_LOOKUP_KEY");
@@ -121,6 +150,7 @@ export function readSettings(env: Record<string, string | undefined>): RelaySett
     adminPort: adminPort!,
     adminToken: adminToken!,
     databaseUrl: databaseUrl!,
+    publicUrl,
     lookupKey: lookupKey!,
     sealKey: sealKey!,
   };

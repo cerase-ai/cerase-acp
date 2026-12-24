@@ -25,6 +25,8 @@ export interface Route {
   address: Address;
 }
 
+export type ChannelCredentials = Record<string, string>;
+
 export type StoreErrorCode = "unavailable" | "taken" | "unknown_machine" | "unknown_route" | "invalid_code";
 
 export class StoreError extends Error {
@@ -47,6 +49,7 @@ interface MemoryState {
   keys: Map<string, KeyEntry>;
   routes: Map<string, Route>;
   routeByAddress: Map<string, string>;
+  channels: Map<string, ChannelCredentials>;
 }
 
 interface RouteRow {
@@ -109,6 +112,12 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX link_codes_machine_idx ON link_codes (machine);
   `,
+  `
+  CREATE TABLE channels (
+    channel text PRIMARY KEY,
+    seal text NOT NULL
+  );
+  `,
 ];
 
 function emptyMemory(): MemoryState {
@@ -117,6 +126,7 @@ function emptyMemory(): MemoryState {
     keys: new Map(),
     routes: new Map(),
     routeByAddress: new Map(),
+    channels: new Map(),
   };
 }
 
@@ -464,6 +474,35 @@ export class RouteStore implements KeyDirectory, RouteTable {
     this.removedListeners.push(listener);
   }
 
+  channel(channel: string): ChannelCredentials | null {
+    const found = this.memory.channels.get(channel);
+    return found ? { ...found } : null;
+  }
+
+  async setChannel(channel: string, credentials: ChannelCredentials): Promise<void> {
+    const value: ChannelCredentials = { ...credentials };
+    const seal = this.vault.seal(JSON.stringify(value), ["channels", channel]);
+    await this.mutate(async (client) => {
+      await client.query(
+        `INSERT INTO channels (channel, seal) VALUES ($1, $2)
+         ON CONFLICT (channel) DO UPDATE SET seal = EXCLUDED.seal`,
+        [channel, seal],
+      );
+    });
+    const next = this.cloneMemory();
+    next.channels.set(channel, value);
+    this.applyMemory(next);
+  }
+
+  async dropChannel(channel: string): Promise<void> {
+    await this.mutate(async (client) => {
+      await client.query("DELETE FROM channels WHERE channel = $1", [channel]);
+    });
+    const next = this.cloneMemory();
+    next.channels.delete(channel);
+    this.applyMemory(next);
+  }
+
   private addressLookup(address: Address): string {
     return this.vault.lookup([address.channel, address.workspace, address.chat, address.topic]);
   }
@@ -474,6 +513,7 @@ export class RouteStore implements KeyDirectory, RouteTable {
       keys: new Map(this.memory.keys),
       routes: new Map(this.memory.routes),
       routeByAddress: new Map(this.memory.routeByAddress),
+      channels: new Map(this.memory.channels),
     };
   }
 
@@ -579,6 +619,7 @@ export class RouteStore implements KeyDirectory, RouteTable {
       const routeRows = await client.query<RouteRow>(
         "SELECT route, machine, person, assistant, language, channel, lookup, seal FROM routes",
       );
+      const channelRows = await client.query<{ channel: string; seal: string }>("SELECT channel, seal FROM channels");
       await client.query("COMMIT");
 
       const next = emptyMemory();
@@ -607,6 +648,34 @@ export class RouteStore implements KeyDirectory, RouteTable {
       }
       if (unopened > 0) {
         this.log.error({ unopened, routes: routeRows.rows.length }, "relay store cannot open routes with its seal key");
+      }
+      let unopenedChannels = 0;
+      for (const row of channelRows.rows) {
+        const text = this.vault.unseal(row.seal, ["channels", row.channel]);
+        if (text === null) {
+          unopenedChannels += 1;
+          continue;
+        }
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            unopenedChannels += 1;
+            continue;
+          }
+          const credentials: ChannelCredentials = {};
+          for (const [key, value] of Object.entries(parsed)) {
+            if (typeof value === "string") credentials[key] = value;
+          }
+          next.channels.set(row.channel, credentials);
+        } catch {
+          unopenedChannels += 1;
+        }
+      }
+      if (unopenedChannels > 0) {
+        this.log.error(
+          { unopened: unopenedChannels, channels: channelRows.rows.length },
+          "relay store cannot open channels with its seal key",
+        );
       }
       await client.query("DELETE FROM link_codes WHERE used = true OR expires_at <= now()");
       return next;

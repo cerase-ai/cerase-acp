@@ -1,15 +1,16 @@
 // The relay's process: settings, its public HTTP and WebSocket server, and its
 // administration server on another port.
 
-import { createHash, createPublicKey, type KeyObject, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, type KeyObject, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Pool } from "pg";
 import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
-import { RelayServer, type RelayTimings } from "./server.js";
+import { RelayServer, type RelayTimings, VendorError } from "./server.js";
 import type { RelaySettings } from "./settings.js";
 import { RouteStore, StoreError } from "./store.js";
+import { secretMatches, telegramAdmin, telegramApi, telegramWebhook } from "./telegram.js";
 import { Vault } from "./vault.js";
 
 export interface RelayApp {
@@ -21,16 +22,22 @@ export interface RelayApp {
 
 export interface StartRelayOptions {
   settings: RelaySettings;
-  apis: Record<string, ChannelApi>;
+  apis?: Record<string, ChannelApi>;
   timings?: Partial<RelayTimings>;
   reloadMs?: number;
   log?: Logger;
+  telegramBaseUrl?: string;
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_HOOK_BODY_BYTES = 256 * 1024;
 const HTTP_TIMEOUT_MS = 10_000;
 const DEFAULT_RELOAD_MS = 20_000;
 const ADMIN_PREFIX = "Bearer ";
+const TELEGRAM_TOKEN_PATTERN = /^[0-9]{5,20}:[A-Za-z0-9_-]{30,100}$/;
+const PACER_CALLS_PER_SECOND = 25;
+const PACER_SHARE = 0.5;
+const PACER_MAX_WAITING = 200;
 
 class BodyTooLargeError extends Error {
   constructor() {
@@ -81,12 +88,12 @@ function sendEmpty(res: ServerResponse, status: number): void {
   res.end();
 }
 
-function readBody(req: IncomingMessage): Promise<Buffer> {
+function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = req.headers["content-length"];
     if (typeof declared === "string") {
       const length = Number(declared);
-      if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+      if (Number.isFinite(length) && length > maxBytes) {
         req.resume();
         reject(new BodyTooLargeError());
         return;
@@ -109,7 +116,7 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
     function onData(chunk: Buffer | string): void {
       const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       total += buf.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         chunks.length = 0;
         req.off("data", onData);
         req.resume();
@@ -276,15 +283,56 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
     await refreshMachines();
 
     const expectedTokenDigest = createHash("sha256").update(settings.adminToken, "utf8").digest();
+    const defaultTelegramApi = telegramApi({
+      token: () => {
+        const channel = store.channel("telegram");
+        return channel !== null && typeof channel.token === "string" ? channel.token : null;
+      },
+      ...(options.telegramBaseUrl !== undefined ? { baseUrl: options.telegramBaseUrl } : {}),
+    });
+    const apis: Record<string, ChannelApi> = { telegram: defaultTelegramApi, ...(options.apis ?? {}) };
     const currentRelay = new RelayServer({
       copy: settings.copy,
       directory: store,
       routes: store,
-      vendor: guardedVendor({ store, vault, apis: options.apis }),
+      vendor: guardedVendor({ store, vault, apis }),
       timings: options.timings,
+      pacer: {
+        callsPerSecond: PACER_CALLS_PER_SECOND,
+        share: () => PACER_SHARE,
+        maxWaitingPerMachine: PACER_MAX_WAITING,
+        chatOf: (request) => {
+          const route = store.get(request.route);
+          return route ? `${route.address.channel}\u0000${route.address.chat}` : request.route;
+        },
+        priorityOf: (request) => {
+          if (request.kind === "typing") return "typing";
+          if (request.kind === "send" && request.args.silent !== true) return "answer";
+          return "status";
+        },
+      },
       log,
     });
     relay = currentRelay;
+    const webhook = telegramWebhook({
+      secret: () => {
+        const channel = store.channel("telegram");
+        return channel !== null && typeof channel.secret === "string" ? channel.secret : null;
+      },
+      store: { routeAt: (address) => store.routeAt(address) },
+      vault,
+      relay: {
+        deliver: (event) => currentRelay.deliver(event),
+        lastSeen: (machine) => currentRelay.lastSeen(machine),
+      },
+      notify: async (route, text) => {
+        const api = apis[route.channel];
+        if (!api) throw new VendorError("unknown_channel");
+        const signal = AbortSignal.timeout(10_000);
+        await api.perform({ address: route.address, kind: "send", args: { text } }, signal);
+      },
+      log,
+    });
 
     store.onRemoved((machine, keyId) => {
       if (keyId === null) {
@@ -307,6 +355,45 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         if (req.method !== "GET") req.resume();
         if (draining) sendJson(res, 503, { status: "draining" });
         else sendJson(res, 200, { status: "ok" });
+        return;
+      }
+      if (pathname === "/hooks/telegram") {
+        if (req.method !== "POST") {
+          req.resume();
+          sendEmpty(res, 404);
+          return;
+        }
+        if (draining) {
+          req.resume();
+          sendEmpty(res, 503);
+          return;
+        }
+        const header = req.headers["x-telegram-bot-api-secret-token"];
+        const provided = typeof header === "string" ? header : undefined;
+        const configured = store.channel("telegram");
+        const expected = configured !== null && typeof configured.secret === "string" ? configured.secret : null;
+        if (!secretMatches(expected, provided)) {
+          req.resume();
+          sendEmpty(res, 401);
+          return;
+        }
+        let body: Buffer;
+        try {
+          body = await readBody(req, MAX_HOOK_BODY_BYTES);
+        } catch (error) {
+          if (error instanceof BodyTooLargeError) {
+            log.warn({ limit: MAX_HOOK_BODY_BYTES }, "telegram webhook body exceeds 256 KiB");
+          }
+          sendEmpty(res, 200);
+          return;
+        }
+        const update = parseJsonObject(body);
+        if (update === null) {
+          sendEmpty(res, 200);
+          return;
+        }
+        const status = await webhook.handle(provided, update);
+        sendEmpty(res, status);
         return;
       }
       req.resume();
@@ -467,6 +554,118 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
           sendEmpty(res, 204);
           return;
         }
+      }
+
+      if (segments.length === 1 && segments[0] === "channels") {
+        if (method === "GET") {
+          const list: Array<Record<string, string>> = [];
+          const telegram = store.channel("telegram");
+          if (telegram !== null) {
+            const entry: Record<string, string> = { channel: "telegram" };
+            if (typeof telegram.bot === "string") entry.bot = telegram.bot;
+            list.push(entry);
+          }
+          sendJson(res, 200, list);
+          return;
+        }
+        req.resume();
+        sendJson(res, 404, { error: "not_found" });
+        return;
+      }
+
+      if (segments.length === 2 && segments[0] === "channels") {
+        const channel = segments[1]!;
+        if (channel !== "telegram") {
+          req.resume();
+          sendJson(res, 404, { error: "unknown_channel" });
+          return;
+        }
+        const telegramBase = options.telegramBaseUrl !== undefined ? { baseUrl: options.telegramBaseUrl } : {};
+        if (method === "PUT") {
+          const read = await readJsonObject(req);
+          if (!read.ok) {
+            sendJson(res, read.status, { error: read.status === 413 ? "too_large" : "invalid" });
+            return;
+          }
+          const keys = Object.keys(read.value);
+          const token = read.value.token;
+          if (
+            keys.length !== 1 ||
+            keys[0] !== "token" ||
+            typeof token !== "string" ||
+            !TELEGRAM_TOKEN_PATTERN.test(token)
+          ) {
+            sendJson(res, 400, { error: "invalid" });
+            return;
+          }
+          const publicUrl = settings.publicUrl ?? null;
+          if (publicUrl === null) {
+            sendJson(res, 409, { error: "no_public_url" });
+            return;
+          }
+          const admin = telegramAdmin({ token, ...telegramBase });
+          let me: { username: string; topics: boolean };
+          try {
+            me = await admin.me();
+          } catch (error) {
+            if (error instanceof VendorError && error.code === "refused") {
+              sendJson(res, 400, { error: "refused" });
+            } else {
+              sendJson(res, 502, { error: "vendor_unavailable" });
+            }
+            return;
+          }
+          const existing = store.channel("telegram");
+          const secret =
+            existing !== null &&
+            existing.token === token &&
+            typeof existing.secret === "string" &&
+            existing.secret.length > 0
+              ? existing.secret
+              : randomBytes(32).toString("base64url");
+          try {
+            await store.setChannel("telegram", { token, secret, bot: me.username });
+          } catch {
+            sendJson(res, 503, { error: "unavailable" });
+            return;
+          }
+          try {
+            await admin.setWebhook(`${publicUrl}/hooks/telegram`, secret);
+          } catch {
+            sendJson(res, 502, { error: "vendor_unavailable" });
+            return;
+          }
+          sendJson(res, 200, { channel: "telegram", bot: me.username, topics: me.topics });
+          return;
+        }
+        if (method === "DELETE") {
+          const existing = store.channel("telegram");
+          if (existing === null) {
+            sendJson(res, 404, { error: "unknown_channel" });
+            return;
+          }
+          const token = typeof existing.token === "string" ? existing.token : null;
+          try {
+            await store.dropChannel("telegram");
+          } catch {
+            sendJson(res, 503, { error: "unavailable" });
+            return;
+          }
+          if (token !== null && token.length > 0) {
+            const admin = telegramAdmin({ token, ...telegramBase });
+            try {
+              await admin.deleteWebhook();
+            } catch (error) {
+              const code = error instanceof VendorError ? error.code : safeErrorName(error);
+              log.warn({ channel: "telegram", code }, "telegram deleteWebhook failed");
+            }
+          }
+          sendEmpty(res, 204);
+          return;
+        }
+        req.resume();
+        sendJson(res, 404, { error: "not_found" });
+        return;
       }
 
       req.resume();

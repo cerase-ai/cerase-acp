@@ -44,6 +44,7 @@ describe("readSettings", () => {
     expect(settings.copy).toBe("a");
     expect(settings.port).toBe(7480);
     expect(settings.adminPort).toBe(7481);
+    expect(settings.publicUrl).toBeNull();
     expect(settings.adminToken).toBe(ADMIN_TOKEN);
     expect(settings.databaseUrl).toBe(DATABASE_URL);
     expect(Buffer.isBuffer(settings.lookupKey)).toBe(true);
@@ -63,6 +64,20 @@ describe("readSettings", () => {
     expect(settings.copy).toBe("b");
     expect(settings.port).toBe(9000);
     expect(settings.adminPort).toBe(9001);
+  });
+
+  it("reads an optional public url, strips trailing slashes and treats empty as absent", () => {
+    const bare = readSettings(validEnv({ CERASE_RELAY_PUBLIC_URL: "https://relay.example.org///" }));
+    expect(bare.publicUrl).toBe("https://relay.example.org");
+
+    const withPath = readSettings(validEnv({ CERASE_RELAY_PUBLIC_URL: "https://relay.example.org/base//" }));
+    expect(withPath.publicUrl).toBe("https://relay.example.org/base");
+
+    const withPort = readSettings(validEnv({ CERASE_RELAY_PUBLIC_URL: "https://relay.example.org:8443/base/" }));
+    expect(withPort.publicUrl).toBe("https://relay.example.org:8443/base");
+
+    const empty = readSettings(validEnv({ CERASE_RELAY_PUBLIC_URL: "" }));
+    expect(empty.publicUrl).toBeNull();
   });
 
   it("accepts port 0 and 65535, and two zero ports", () => {
@@ -134,6 +149,36 @@ describe("readSettings", () => {
         env: validEnv({ CERASE_RELAY_SEAL_KEY: "12".repeat(31) }),
         variable: "CERASE_RELAY_SEAL_KEY",
       },
+      {
+        name: "public url not https",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "http://relay.example.org" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
+      {
+        name: "public url not a url",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "not a url" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
+      {
+        name: "public url without host",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "https://" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
+      {
+        name: "public url with user",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "https://user:pass@relay.example.org" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
+      {
+        name: "public url with query",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "https://relay.example.org/?a=1" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
+      {
+        name: "public url with hash",
+        env: validEnv({ CERASE_RELAY_PUBLIC_URL: "https://relay.example.org/#x" }),
+        variable: "CERASE_RELAY_PUBLIC_URL",
+      },
     ];
     for (const item of cases) {
       const error = settingsError(item.env);
@@ -151,6 +196,7 @@ describe("readSettings", () => {
       CERASE_RELAY_DATABASE_URL: "SECRET_DATABASE_URL_VALUE_6e7f",
       CERASE_RELAY_LOOKUP_KEY: "SECRET_LOOKUP_KEY_VALUE_8a9b",
       CERASE_RELAY_SEAL_KEY: "SECRET_SEAL_KEY_VALUE_0c1d",
+      CERASE_RELAY_PUBLIC_URL: "SECRET_PUBLIC_URL_VALUE_3f4a",
     };
     const error = settingsError(planted);
     expect([...error.names].sort()).toEqual(Object.keys(planted).sort());

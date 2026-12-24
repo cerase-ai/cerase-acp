@@ -241,8 +241,67 @@ export function telegramApi(o: { token: () => string | null; fetch?: typeof fetc
   };
 }
 
-function secretMatches(expected: string | null, provided: string | undefined): boolean {
-  if (expected === null || provided === undefined) return false;
+export interface TelegramAdmin {
+  me(): Promise<{ username: string; topics: boolean }>;
+  setWebhook(url: string, secret: string): Promise<void>;
+  deleteWebhook(): Promise<void>;
+}
+
+export function telegramAdmin(o: { token: string; fetch?: typeof fetch; baseUrl?: string }): TelegramAdmin {
+  const doFetch = o.fetch ?? fetch;
+  const baseUrl = (o.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+
+  async function call(method: string, body: Record<string, unknown>): Promise<unknown> {
+    let status = 0;
+    let raw = "";
+    try {
+      const response = await doFetch(`${baseUrl}/bot${o.token}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+      status = response.status;
+      raw = await response.text();
+    } catch {
+      throw new VendorError("vendor_unavailable");
+    }
+    if (status === 401 || status === 404) throw new VendorError("refused");
+    if (status < 200 || status >= 300) throw new VendorError("vendor_unavailable");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new VendorError("vendor_unavailable");
+    }
+    if (!isRecord(parsed) || parsed.ok !== true) throw new VendorError("vendor_unavailable");
+    return parsed.result;
+  }
+
+  return {
+    async me(): Promise<{ username: string; topics: boolean }> {
+      const result = await call("getMe", {});
+      if (!isRecord(result) || typeof result.username !== "string" || result.username.length === 0) {
+        throw new VendorError("vendor_unavailable");
+      }
+      return { username: result.username, topics: result.has_topics_enabled === true };
+    },
+    async setWebhook(url: string, secret: string): Promise<void> {
+      await call("setWebhook", {
+        url,
+        secret_token: secret,
+        max_connections: 100,
+        allowed_updates: ["message"],
+      });
+    },
+    async deleteWebhook(): Promise<void> {
+      await call("deleteWebhook", {});
+    },
+  };
+}
+
+export function secretMatches(expected: string | null, provided: string | undefined): boolean {
+  if (expected === null || expected.length === 0 || provided === undefined) return false;
   const left = createHash("sha256").update(expected, "utf8").digest();
   const right = createHash("sha256").update(provided, "utf8").digest();
   return timingSafeEqual(left, right);
@@ -308,7 +367,7 @@ export function telegramWebhook(o: {
   now?: () => number;
   log?: Logger;
 }): { handle(secretHeader: string | undefined, body: Record<string, unknown>): Promise<number> } {
-  const now = o.now ?? Date.now;
+  const now = o.now ?? (() => Date.now());
   const builtAt = now();
   const log = o.log ?? makeLogger("cerase-acp.relay.telegram");
   const lastNotice = new Map<string, { at: number; token: number }>();

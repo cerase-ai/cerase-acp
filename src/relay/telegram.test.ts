@@ -5,11 +5,11 @@ import { createServer, type IncomingHttpHeaders, type ServerResponse } from "nod
 import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
 import pino, { type Logger } from "pino";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compareOrder, type EventFrame } from "./protocol.js";
 import { type DeliveryResult, VendorError } from "./server.js";
 import type { Address, Route } from "./store.js";
-import { telegramApi, telegramWebhook } from "./telegram.js";
+import { telegramAdmin, telegramApi, telegramWebhook } from "./telegram.js";
 import { Vault } from "./vault.js";
 
 const TOKEN = "PLANTED_TOKEN_9f2a";
@@ -153,6 +153,13 @@ async function closedBaseUrl(): Promise<string> {
 function makeApi(fake: FakeTelegram, options: { token?: string | null; baseUrl?: string } = {}) {
   const token = options.token === undefined ? TOKEN : options.token;
   return telegramApi({ token: () => token, baseUrl: options.baseUrl ?? fake.baseUrl });
+}
+
+function makeAdmin(fake: FakeTelegram, options: { token?: string; baseUrl?: string } = {}) {
+  return telegramAdmin({
+    token: options.token ?? TOKEN,
+    baseUrl: options.baseUrl ?? fake.baseUrl,
+  });
 }
 
 async function catchError(promise: Promise<unknown>): Promise<unknown> {
@@ -709,6 +716,144 @@ describe("telegramApi", () => {
     expect(rendered).not.toContain(TOKEN);
     expect(rendered).not.toContain(CHAT_ID);
     expect(rendered).not.toContain(DESCRIPTION);
+  });
+});
+
+describe("telegramAdmin", () => {
+  let fake: FakeTelegram;
+
+  beforeEach(async () => {
+    fake = await startFakeTelegram();
+  });
+
+  afterEach(async () => {
+    await fake.close();
+  });
+
+  it("reads getMe into username and topics and uses a 10 second timeout", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      fake.respond = (_request, response) => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: true, result: { username: "ada_bot", has_topics_enabled: true } }));
+      };
+      const admin = makeAdmin(fake);
+      await expect(admin.me()).resolves.toEqual({ username: "ada_bot", topics: true });
+      expect(fake.requests).toHaveLength(1);
+      expect(fake.requests[0]!.path).toBe(`/bot${TOKEN}/getMe`);
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(timeoutSpy.mock.calls.every(([ms]) => ms === 10_000)).toBe(true);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it("treats has_topics_enabled other than true as false", async () => {
+    for (const result of [
+      { username: "ada_bot", has_topics_enabled: false },
+      { username: "ada_bot" },
+      { username: "ada_bot", has_topics_enabled: "true" },
+    ]) {
+      fake.respond = (_request, response) => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: true, result }));
+      };
+      await expect(makeAdmin(fake).me()).resolves.toEqual({ username: "ada_bot", topics: false });
+    }
+  });
+
+  it("sets the webhook with the exact body and deletes it with an empty body", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      fake.respond = (_request, response) => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: true, result: true }));
+      };
+      const admin = makeAdmin(fake);
+      await expect(admin.setWebhook("https://relay.example.org/hooks/telegram", SECRET)).resolves.toBeUndefined();
+      await expect(admin.deleteWebhook()).resolves.toBeUndefined();
+      expect(fake.requests).toHaveLength(2);
+      const set = fake.requests[0]!;
+      expect(set.path).toBe(`/bot${TOKEN}/setWebhook`);
+      expect(set.body).toEqual({
+        url: "https://relay.example.org/hooks/telegram",
+        secret_token: SECRET,
+        max_connections: 100,
+        allowed_updates: ["message"],
+      });
+      const del = fake.requests[1]!;
+      expect(del.path).toBe(`/bot${TOKEN}/deleteWebhook`);
+      expect(del.body).toEqual({});
+      expect(timeoutSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(timeoutSpy.mock.calls.every(([ms]) => ms === 10_000)).toBe(true);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it("uses a fetch given by the caller", async () => {
+    const calls: Array<{ url: string; signal: AbortSignal | null | undefined }> = [];
+    const admin = telegramAdmin({
+      token: TOKEN,
+      fetch: async (input, init) => {
+        calls.push({ url: String(input), signal: init?.signal });
+        return new Response(JSON.stringify({ ok: true, result: { username: "ada_bot", has_topics_enabled: true } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await expect(admin.me()).resolves.toEqual({ username: "ada_bot", topics: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`https://api.telegram.org/bot${TOKEN}/getMe`);
+    expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("throws refused for 401 and 404 and vendor_unavailable for anything else, never the token", async () => {
+    const cases: Array<{ status: number; body: unknown; contentType?: string; code: string }> = [
+      { status: 401, body: telegramError(401, `Unauthorized ${DESCRIPTION}`), code: "refused" },
+      { status: 404, body: telegramError(404, `Not Found ${DESCRIPTION}`), code: "refused" },
+      { status: 400, body: telegramError(400, `Bad Request ${DESCRIPTION}`), code: "vendor_unavailable" },
+      { status: 429, body: telegramError(429, `Too Many Requests ${DESCRIPTION}`), code: "vendor_unavailable" },
+      { status: 500, body: telegramError(500, `Internal ${DESCRIPTION}`), code: "vendor_unavailable" },
+      {
+        status: 503,
+        body: `Service Unavailable ${DESCRIPTION}`,
+        contentType: "text/plain",
+        code: "vendor_unavailable",
+      },
+      { status: 200, body: { ok: false, error_code: 400, description: DESCRIPTION }, code: "vendor_unavailable" },
+    ];
+    for (const item of cases) {
+      fake.respond = (_request, response) => {
+        response.writeHead(item.status, { "content-type": item.contentType ?? "application/json" });
+        response.end(typeof item.body === "string" ? item.body : JSON.stringify(item.body));
+      };
+      const admin = makeAdmin(fake);
+      for (const operation of [
+        () => admin.me(),
+        () => admin.setWebhook("https://relay.example.org/hooks/telegram", SECRET),
+        () => admin.deleteWebhook(),
+      ]) {
+        const error = await catchError(operation());
+        expect(error).toBeInstanceOf(VendorError);
+        const vendorError = error as VendorError;
+        expect(vendorError.code).toBe(item.code);
+        const rendered = inspect(vendorError, { depth: 10, showHidden: true });
+        expect(rendered).not.toContain(TOKEN);
+        expect(rendered).not.toContain(DESCRIPTION);
+        expect(rendered).not.toContain(SECRET);
+      }
+    }
+  });
+
+  it("maps a network failure to vendor_unavailable without leaking", async () => {
+    const admin = makeAdmin(fake, { baseUrl: await closedBaseUrl() });
+    const error = await catchError(admin.me());
+    expect(error).toBeInstanceOf(VendorError);
+    expect((error as VendorError).code).toBe("vendor_unavailable");
+    const rendered = inspect(error, { depth: 10, showHidden: true });
+    expect(rendered).not.toContain(TOKEN);
   });
 });
 
