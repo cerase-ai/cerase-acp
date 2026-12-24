@@ -28,6 +28,27 @@ interface PerfRequest {
   args: Record<string, unknown>;
 }
 
+type RelayPriority = "answer" | "status" | "typing";
+
+interface RelayPacerConfig {
+  callsPerSecond: number;
+  share(): number;
+  maxWaitingPerMachine: number;
+  chatOf(request: PerfRequest): string;
+  priorityOf(request: PerfRequest): RelayPriority;
+}
+
+function makePacerConfig(overrides: Partial<RelayPacerConfig> = {}): RelayPacerConfig {
+  return {
+    callsPerSecond: 25,
+    share: () => 1,
+    maxWaitingPerMachine: 200,
+    chatOf: (request) => String(request.args.chat ?? "default"),
+    priorityOf: () => "answer",
+    ...overrides,
+  };
+}
+
 class RawBox {
   readonly frames: Array<Record<string, unknown>> = [];
   readonly closed: Promise<{ code: number; reason: string }>;
@@ -97,6 +118,20 @@ async function waitFor(condition: () => boolean, timeoutMs = 2000, label = "cond
 
 function uuid(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+}
+
+async function nextMatching(
+  box: RawBox,
+  predicate: (frame: Record<string, unknown>) => boolean,
+  timeoutMs = 2000,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("timed out waiting for a matching frame");
+    const frame = await box.next(remaining);
+    if (predicate(frame)) return frame;
+  }
 }
 
 function makeEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -204,6 +239,7 @@ async function startRelay(options: {
   routes: ReturnType<typeof makeRoutes>;
   vendor: { perform(request: PerfRequest, signal: AbortSignal): Promise<unknown> };
   timings?: Partial<typeof baseTimings>;
+  pacer?: RelayPacerConfig;
 }) {
   const httpServer = createServer((_request, response) => {
     response.writeHead(404);
@@ -215,6 +251,7 @@ async function startRelay(options: {
     routes: options.routes,
     vendor: options.vendor,
     timings: { ...baseTimings, ...options.timings },
+    pacer: options.pacer,
   });
   server.attach(httpServer, "/relay");
   await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
@@ -985,5 +1022,175 @@ describe("RelayServer", () => {
     relay.server.disconnect("m1", "key-1");
     expect((await box.closed).code).toBe(4401);
     await waitFor(() => !relay.server.connected("m1"), 2000, "m1 disconnected with its key");
+  });
+
+  it("paces operations across machines, keeps 200 waiting per machine and answers the rest busy", async () => {
+    const keyA = makeMachineKey();
+    const keyB = makeMachineKey();
+    const calls: PerfRequest[] = [];
+    const relay = await startRelay({
+      directory: makeDirectory({
+        "key-a": { machine: "m1", publicKey: keyA.publicKey },
+        "key-b": { machine: "m2", publicKey: keyB.publicKey },
+      }),
+      routes: makeRoutes({ r1: "m1", r2: "m2" }),
+      vendor: {
+        async perform(request) {
+          calls.push(request);
+          // The first operation of machine A never settles, so A keeps exactly
+          // one running call and 200 waiting ones while B is served.
+          if (request.machine === "m1") return new Promise(() => {});
+          return { n: request.args.n };
+        },
+      },
+      pacer: makePacerConfig(),
+    });
+    cleanups.push(() => relay.close());
+    const boxA = await connectBox(relay, keyA, "key-a");
+    cleanups.push(async () => boxA.close());
+    const boxB = await connectBox(relay, keyB, "key-b");
+    cleanups.push(async () => boxB.close());
+
+    for (let index = 0; index < 1000; index += 1) {
+      boxA.send({
+        t: "op",
+        id: uuid(index + 1),
+        route: "r1",
+        kind: "send",
+        args: { chat: "a-chat", n: index },
+      });
+    }
+    const sentBAt = Date.now();
+    boxB.send({
+      t: "op",
+      id: uuid(5000),
+      route: "r2",
+      kind: "send",
+      args: { chat: "b-chat", n: 5000 },
+    });
+    const doneB = await nextMatching(boxB, (frame) => frame.t === "done" && frame.id === uuid(5000), 2000);
+    expect(Date.now() - sentBAt).toBeLessThan(2000);
+    expect(doneB).toEqual({ t: "done", id: uuid(5000), ok: true, result: { n: 5000 } });
+
+    const busyA: Record<string, unknown>[] = [];
+    while (busyA.length < 799) {
+      const frame = await boxA.next(2000);
+      if (frame.t === "done" && (frame.error as Record<string, unknown> | undefined)?.code === "busy") {
+        busyA.push(frame);
+      }
+    }
+    for (const frame of busyA) {
+      expect(frame.ok).toBe(false);
+      expect(frame.error).toEqual({ code: "busy" });
+    }
+    // 1 running + 200 waiting are kept; the 799 overflow calls are busy and not remembered.
+    expect(calls.filter((request) => request.machine === "m1")).toHaveLength(1);
+    expect(relay.server.remembered("m1")).toBe(201);
+  }, 15000);
+
+  it("does not remember an operation answered busy, so the same id is performed later", async () => {
+    const key = makeMachineKey();
+    const calls: PerfRequest[] = [];
+    let releaseBlock!: (result: string) => void;
+    const relay = await startRelay({
+      directory: makeDirectory({ "key-1": { machine: "m1", publicKey: key.publicKey } }),
+      routes: makeRoutes({ r1: "m1" }),
+      vendor: {
+        async perform(request) {
+          calls.push(request);
+          if (request.kind === "block") {
+            return new Promise<string>((resolve) => {
+              releaseBlock = resolve;
+            });
+          }
+          return request.kind;
+        },
+      },
+      pacer: makePacerConfig({ maxWaitingPerMachine: 1 }),
+    });
+    cleanups.push(() => relay.close());
+    const box = await connectBox(relay, key);
+    cleanups.push(async () => box.close());
+
+    box.send({ t: "op", id: uuid(1), route: "r1", kind: "block", args: { chat: "c1" } });
+    await waitFor(() => calls.length === 1, 1000, "blocking vendor call");
+    box.send({ t: "op", id: uuid(2), route: "r1", kind: "wait", args: { chat: "c1" } });
+    box.send({ t: "op", id: uuid(3), route: "r1", kind: "busy", args: { chat: "c1" } });
+    const busy = await nextMatching(box, (frame) => frame.t === "done" && frame.id === uuid(3), 2000);
+    expect(busy).toEqual({ t: "done", id: uuid(3), ok: false, error: { code: "busy" } });
+
+    releaseBlock("blocked");
+    const waited = await nextMatching(box, (frame) => frame.t === "done" && frame.id === uuid(2), 2000);
+    expect(waited).toEqual({ t: "done", id: uuid(2), ok: true, result: "wait" });
+
+    box.send({ t: "op", id: uuid(3), route: "r1", kind: "again", args: { chat: "c1" } });
+    const again = await nextMatching(box, (frame) => frame.t === "done" && frame.id === uuid(3), 2000);
+    expect(again).toEqual({ t: "done", id: uuid(3), ok: true, result: "again" });
+    expect(calls.filter((request) => request.kind === "again")).toHaveLength(1);
+  });
+
+  it("drains started operations and answers waiting ones closing without remembering them", async () => {
+    const key = makeMachineKey();
+    const calls: PerfRequest[] = [];
+    let releaseSlow!: (result: string) => void;
+    const relay = await startRelay({
+      directory: makeDirectory({ "key-1": { machine: "m1", publicKey: key.publicKey } }),
+      routes: makeRoutes({ r1: "m1" }),
+      vendor: {
+        async perform(request) {
+          calls.push(request);
+          if (request.kind === "slow") {
+            return new Promise<string>((resolve) => {
+              releaseSlow = resolve;
+            });
+          }
+          return request.kind;
+        },
+      },
+      pacer: makePacerConfig(),
+      timings: { drainMs: 1000 },
+    });
+    cleanups.push(() => relay.close());
+    const box = await connectBox(relay, key);
+    cleanups.push(async () => box.close());
+
+    box.send({ t: "op", id: uuid(1), route: "r1", kind: "slow", args: { chat: "c1" } });
+    await waitFor(() => calls.length === 1, 1000, "slow vendor call");
+    box.send({ t: "op", id: uuid(2), route: "r1", kind: "quick", args: { chat: "c1" } });
+    box.send({ t: "op", id: uuid(3), route: "r1", kind: "quick", args: { chat: "c1" } });
+    await delay(50);
+
+    const drained = relay.server.drain();
+    const seen: Record<string, unknown>[] = [];
+    while (
+      !seen.some((frame) => frame.t === "closing") ||
+      !seen.some((frame) => frame.t === "done" && frame.id === uuid(2)) ||
+      !seen.some((frame) => frame.t === "done" && frame.id === uuid(3))
+    ) {
+      seen.push(await box.next(2000));
+    }
+    expect(seen.find((frame) => frame.t === "closing")).toEqual({ t: "closing" });
+    expect(seen.find((frame) => frame.t === "done" && frame.id === uuid(2))).toEqual({
+      t: "done",
+      id: uuid(2),
+      ok: false,
+      error: { code: "closing" },
+    });
+    expect(seen.find((frame) => frame.t === "done" && frame.id === uuid(3))).toEqual({
+      t: "done",
+      id: uuid(3),
+      ok: false,
+      error: { code: "closing" },
+    });
+    expect(calls).toHaveLength(1);
+
+    releaseSlow("finished");
+    const done1 = await nextMatching(box, (frame) => frame.t === "done" && frame.id === uuid(1), 2000);
+    expect(done1).toEqual({ t: "done", id: uuid(1), ok: true, result: "finished" });
+    expect((await box.closed).code).toBe(1001);
+    await drained;
+    expect(calls).toHaveLength(1);
+    // Only the operation that started is remembered as done.
+    expect(relay.server.remembered("m1")).toBe(1);
   });
 });

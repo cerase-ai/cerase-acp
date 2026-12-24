@@ -8,6 +8,7 @@ import type { Logger } from "pino";
 import { WebSocket, WebSocketServer } from "ws";
 import { makeLogger } from "../logger.js";
 import { makeMachineKey, verifyProof } from "./handshake.js";
+import { Pacer, PacerBusyError, PacerDroppedError, type Priority } from "./pacer.js";
 import {
   type AckFrame,
   type DoneError,
@@ -66,6 +67,14 @@ export interface RelayVendor {
   perform(request: VendorRequest, signal: AbortSignal): Promise<unknown>;
 }
 
+export interface RelayPacerConfig {
+  callsPerSecond: number;
+  share(): number;
+  maxWaitingPerMachine: number;
+  chatOf(request: VendorRequest): string;
+  priorityOf(request: VendorRequest): Priority;
+}
+
 export interface RelayServerOptions {
   copy: string;
   directory: KeyDirectory;
@@ -73,6 +82,7 @@ export interface RelayServerOptions {
   vendor: RelayVendor;
   timings?: Partial<RelayTimings>;
   log?: Logger;
+  pacer?: RelayPacerConfig;
 }
 
 export type DeliveryResult = "acked" | "unreachable" | "timeout" | "unrouted";
@@ -82,13 +92,15 @@ export class VendorError extends Error {
   readonly code: string;
   readonly retryAfterMs?: number;
   readonly relayMessage?: string;
+  readonly scope?: "chat" | "app";
 
-  constructor(code: string, options?: { retryAfterMs?: number; message?: string }) {
+  constructor(code: string, options?: { retryAfterMs?: number; message?: string; scope?: "chat" | "app" }) {
     super(options?.message ?? code);
     this.name = "VendorError";
     this.code = code;
     this.retryAfterMs = options?.retryAfterMs;
     this.relayMessage = options?.message;
+    this.scope = options?.scope;
   }
 }
 
@@ -137,6 +149,8 @@ export class RelayServer {
   private readonly vendor: RelayVendor;
   private readonly timings: RelayTimings;
   private readonly log: Logger;
+  private readonly pacer?: Pacer;
+  private readonly pacerConfig?: RelayPacerConfig;
   private readonly fallbackKey = makeMachineKey();
 
   private wss?: WebSocketServer;
@@ -164,6 +178,15 @@ export class RelayServer {
     this.vendor = options.vendor;
     this.timings = { ...DEFAULT_TIMINGS, ...options.timings };
     this.log = options.log ?? makeLogger("cerase-acp.relay.server");
+    this.pacerConfig = options.pacer;
+    if (options.pacer) {
+      const config = options.pacer;
+      this.pacer = new Pacer({
+        callsPerSecond: config.callsPerSecond,
+        share: () => config.share(),
+        maxWaitingPerMachine: config.maxWaitingPerMachine,
+      });
+    }
     this.sweepTimer = setInterval(
       () => this.sweepOpMemory(),
       Math.max(1, Math.min(Math.floor(this.timings.opMemoryMs / 10), 1000)),
@@ -276,6 +299,7 @@ export class RelayServer {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.pacer?.stop();
     if (this.httpServer && this.upgradeHandler) {
       this.httpServer.off("upgrade", this.upgradeHandler);
     }
@@ -490,12 +514,13 @@ export class RelayServer {
     const controller = new AbortController();
     const record: OpRecord = { state: "running", waiters: [{ conn }], controller };
     memory.set(frame.id, record);
-    this.send(conn, { t: "accepted", id: frame.id });
     this.openOps += 1;
     const request: VendorRequest = { machine, route: frame.route, kind: frame.kind, args: frame.args };
-    Promise.resolve()
-      .then(() => this.vendor.perform(request, controller.signal))
-      .then(
+    const perform = (): Promise<unknown> =>
+      Promise.resolve().then(() => this.vendor.perform(request, controller.signal));
+    if (!this.pacer || !this.pacerConfig) {
+      this.send(conn, { t: "accepted", id: frame.id });
+      perform().then(
         (result) => {
           this.finishOp(machine, frame.id, record, resultDone(frame.id, result));
         },
@@ -503,6 +528,58 @@ export class RelayServer {
           this.finishOp(machine, frame.id, record, errorDone(frame.id, error));
         },
       );
+      return;
+    }
+    const pacerConfig = this.pacerConfig;
+    this.pacer
+      .run({
+        machine,
+        chat: pacerConfig.chatOf(request),
+        priority: pacerConfig.priorityOf(request),
+        onQueued: () => this.send(conn, { t: "accepted", id: frame.id }),
+        perform,
+      })
+      .then(
+        (result) => {
+          this.finishOp(machine, frame.id, record, resultDone(frame.id, result));
+        },
+        (error: unknown) => {
+          this.failPacedOp(machine, frame.id, record, error);
+        },
+      );
+  }
+
+  private failPacedOp(machine: string, id: string, record: OpRecord, error: unknown): void {
+    if (error instanceof PacerBusyError) {
+      this.rejectPacedOp(machine, id, record, { code: "busy" });
+      return;
+    }
+    if (error instanceof PacerDroppedError) {
+      // A drop while draining is the relay closing, not the call being evicted.
+      this.rejectPacedOp(machine, id, record, { code: this.draining ? "closing" : "dropped" });
+      return;
+    }
+    this.finishOp(machine, id, record, errorDone(id, error));
+  }
+
+  private rejectPacedOp(machine: string, id: string, record: OpRecord, error: DoneError): void {
+    // Busy, dropped and closing operations are forgotten so their id may be
+    // sent again, unlike a finished operation whose result is remembered.
+    const memory = this.opMemory.get(machine);
+    if (memory && memory.get(id) === record) memory.delete(id);
+    record.state = "done";
+    record.controller = undefined;
+    const waiters = record.waiters;
+    record.waiters = [];
+    const done: DoneFrame = { t: "done", id, ok: false, error };
+    for (const waiter of waiters) {
+      if (waiter.conn.state === "ready") this.send(waiter.conn, done);
+    }
+    this.openOps -= 1;
+    if (this.openOps <= 0) {
+      this.openOps = 0;
+      this.wakeOpenOpWaiters();
+    }
   }
 
   private finishOp(machine: string, id: string, record: OpRecord, done: DoneFrame): void {
@@ -716,6 +793,9 @@ export class RelayServer {
       this.resolvePendingAcks(conn, "timeout");
       if (conn.ws.readyState === WebSocket.OPEN) this.send(conn, { t: "closing" });
     }
+    // Stop the pacer so waiting operations are answered closing and only the
+    // calls that already started are allowed to finish.
+    this.pacer?.stop();
     await this.waitForOpenOps();
     const closing = [...this.allConnections].map((conn) => {
       this.detachConnection(conn, "timeout");
