@@ -495,7 +495,7 @@ describe("relay channels store", () => {
     cleanups.push(() => store.close());
 
     const versions = await pg.query<{ version: number }>("SELECT version FROM schema_version ORDER BY version");
-    expect(versions.map((row) => row.version)).toEqual([1, 2]);
+    expect(versions.map((row) => row.version)).toEqual([1, 2, 3]);
     const columns = await pg.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
        WHERE table_schema = 'public' AND table_name = 'channels' ORDER BY ordinal_position`,
@@ -624,6 +624,21 @@ describe("relay channels store", () => {
 });
 
 describe("relay channels administration port", () => {
+  it("says the bot has no topics when Telegram refuses to switch them on", async () => {
+    const fake = await startFake();
+    fake.respond = (request, response) => {
+      const refused = request.path.endsWith("/setMySettings");
+      response.writeHead(refused ? 400 : 200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify(refused ? { ok: false, error_code: 400 } : { ok: true, result: { username: USERNAME } }),
+      );
+    };
+    const { app, settings } = await startApp({ telegramBaseUrl: fake.baseUrl });
+    const configured = await configureTelegram(app, settings.adminToken, fake);
+    expect(configured.status, configured.text).toBe(200);
+    expect(configured.body).toEqual({ channel: "telegram", bot: USERNAME, topics: false });
+  });
+
   it("refuses every channel administration call without the right bearer token and changes nothing", async () => {
     const fake = await startFake();
     const { app, settings } = await startApp({ telegramBaseUrl: fake.baseUrl });
@@ -783,7 +798,7 @@ describe("relay channels administration port", () => {
     const firstWebhook = setWebhooks()[0]!.body;
     expect(firstWebhook.url).toBe("https://relay.example.org/hooks/telegram");
     expect(firstWebhook.max_connections).toBe(100);
-    expect(firstWebhook.allowed_updates).toEqual(["message"]);
+    expect(firstWebhook.allowed_updates).toEqual(["message", "callback_query"]);
     expect(first.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     const listResponse = await adminGet(app, adminToken, "/channels");
@@ -807,7 +822,10 @@ describe("relay channels administration port", () => {
     };
     const third = await configureTelegram(app, adminToken, fake, secondToken);
     expect(third.status, third.text).toBe(200);
-    expect(third.body).toEqual({ channel: "telegram", bot: "second_bot", topics: false });
+    expect(third.body).toEqual({ channel: "telegram", bot: "second_bot", topics: true });
+    expect(fake.requests.filter((request) => request.path.endsWith("/setMySettings")).map((r) => r.body)).toEqual([
+      { has_topics_enabled: true, allows_users_to_create_topics: false, can_join_groups: false },
+    ]);
     expect(setWebhooks()).toHaveLength(3);
     const thirdSecret = setWebhooks()[2]!.body.secret_token;
     expect(typeof thirdSecret).toBe("string");
@@ -1334,7 +1352,7 @@ describe("relay telegram end to end", () => {
     expect(setWebhook!.path).toBe(`/bot${TELEGRAM_TOKEN}/setWebhook`);
     expect(setWebhook!.body.url).toBe("https://relay.example.org/hooks/telegram");
     expect(setWebhook!.body.max_connections).toBe(100);
-    expect(setWebhook!.body.allowed_updates).toEqual(["message"]);
+    expect(setWebhook!.body.allowed_updates).toEqual(["message", "callback_query"]);
     expect(configured.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     const channelsResponse = await adminGet(app, settings.adminToken, "/channels");

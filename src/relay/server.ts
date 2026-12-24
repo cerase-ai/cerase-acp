@@ -511,7 +511,9 @@ export class RelayServer {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "closing" } });
       return;
     }
-    if (this.routes.machineOf(frame.route) !== machine) {
+    // A link operation acts for the machine itself: the person has no route yet.
+    const linking = frame.kind.startsWith("link.");
+    if (!linking && this.routes.machineOf(frame.route) !== machine) {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "route_refused" } });
       return;
     }
@@ -523,7 +525,7 @@ export class RelayServer {
     const request: VendorRequest = { machine, route: frame.route, kind: frame.kind, args: frame.args };
     const perform = (): Promise<unknown> =>
       Promise.resolve().then(() => this.vendor.perform(request, controller.signal));
-    if (!this.pacer || !this.pacerConfig) {
+    if (linking || !this.pacer || !this.pacerConfig) {
       this.send(conn, { t: "accepted", id: frame.id });
       perform().then(
         (result) => {

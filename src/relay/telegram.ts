@@ -7,11 +7,17 @@ import { makeLogger } from "../logger.js";
 import { type ApiResult, type ChannelApi, eventRefs } from "./guard.js";
 import type { EventFrame } from "./protocol.js";
 import { type DeliveryResult, VendorError } from "./server.js";
-import type { Address, Route } from "./store.js";
+import { type Address, type Route, SECOND_MACHINE } from "./store.js";
 import type { Vault } from "./vault.js";
 
 const DEFAULT_BASE_URL = "https://api.telegram.org";
 const MAX_TEXT_UNITS = 4096;
+const MAX_TOPIC_NAME = 128;
+const TOPIC_METHODS: Record<string, string> = {
+  "topic.open": "createForumTopic",
+  "topic.rename": "editForumTopic",
+  "topic.close": "deleteForumTopic",
+};
 const UNREACHABLE_WINDOW_MS = 120_000;
 const NOTICE_INTERVAL_MS = 10 * 60 * 1000;
 const ITALIAN_NOTICE =
@@ -98,6 +104,29 @@ function replyMarkup(buttons: Button[]): Record<string, unknown> {
   return { inline_keyboard: buttons.map((button) => [{ text: button.text, url: button.url }]) };
 }
 
+/** Outside a topic the chat itself is written to, also by a second machine whose base route has a name of its own. */
+function threadOf(address: Address): { message_thread_id?: number } {
+  return address.topic === "" || address.topic.startsWith(SECOND_MACHINE)
+    ? {}
+    : { message_thread_id: Number(address.topic) };
+}
+
+function buildTopic(address: Address, kind: string, args: Args): BuiltCall {
+  if (!onlyKeys(args, kind === "topic.close" ? [] : ["name"])) invalid();
+  const body: Record<string, unknown> = { chat_id: address.chat };
+  if (kind !== "topic.open") {
+    const thread = threadOf(address);
+    if (thread.message_thread_id === undefined) invalid();
+    Object.assign(body, thread);
+  }
+  if (kind !== "topic.close") {
+    const name = validString(args.name);
+    if (name.length < 1 || name.length > MAX_TOPIC_NAME) invalid();
+    body.name = name;
+  }
+  return { method: TOPIC_METHODS[kind]!, body };
+}
+
 function buildSend(address: Address, args: Args): BuiltCall {
   if (!onlyKeys(args, SEND_KEYS)) invalid();
   const text = validText(args.text);
@@ -105,7 +134,7 @@ function buildSend(address: Address, args: Args): BuiltCall {
   const silent = optionalBoolean(args.silent);
   const buttons = args.buttons === undefined ? undefined : validButtons(args.buttons);
   const body: Record<string, unknown> = { chat_id: address.chat };
-  if (address.topic !== "") body.message_thread_id = Number(address.topic);
+  Object.assign(body, threadOf(address));
   body.text = text;
   if (html) body.parse_mode = "HTML";
   if (silent) body.disable_notification = true;
@@ -143,7 +172,7 @@ function buildDelete(address: Address, args: Args): BuiltCall {
 function buildTyping(address: Address, args: Args): BuiltCall {
   if (!onlyKeys(args, TYPING_KEYS)) invalid();
   const body: Record<string, unknown> = { chat_id: address.chat };
-  if (address.topic !== "") body.message_thread_id = Number(address.topic);
+  Object.assign(body, threadOf(address));
   body.action = "typing";
   return { method: "sendChatAction", body };
 }
@@ -158,6 +187,10 @@ function buildCall(kind: string, address: Address, args: Args): BuiltCall {
       return buildDelete(address, args);
     case "typing":
       return buildTyping(address, args);
+    case "topic.open":
+    case "topic.rename":
+    case "topic.close":
+      return buildTopic(address, kind, args);
     default:
       throw new VendorError("unknown_kind");
   }
@@ -204,6 +237,11 @@ export function telegramApi(o: { token: () => string | null; fetch?: typeof fetc
           if (typeof id !== "number") return { result: {} };
           return { result: { message_id: id }, messages: [String(id)] };
         }
+        if (request.kind === "topic.open") {
+          const thread = isRecord(parsed.result) ? parsed.result.message_thread_id : undefined;
+          if (typeof thread !== "number") throw new VendorError("vendor_unavailable");
+          return { result: { thread } };
+        }
         return { result: {} };
       }
 
@@ -243,6 +281,9 @@ export function telegramApi(o: { token: () => string | null; fetch?: typeof fetc
 
 export interface TelegramAdmin {
   me(): Promise<{ username: string; topics: boolean }>;
+  call(method: string, body: Record<string, unknown>): Promise<unknown>;
+  /** Whether the bot now has topics in private chats. False when Telegram refuses. */
+  enableTopics(): Promise<boolean>;
   setWebhook(url: string, secret: string): Promise<void>;
   deleteWebhook(): Promise<void>;
 }
@@ -267,6 +308,7 @@ export function telegramAdmin(o: { token: string; fetch?: typeof fetch; baseUrl?
       throw new VendorError("vendor_unavailable");
     }
     if (status === 401 || status === 404) throw new VendorError("refused");
+    if (status === 400 || status === 403) throw new VendorError("rejected");
     if (status < 200 || status >= 300) throw new VendorError("vendor_unavailable");
     let parsed: unknown;
     try {
@@ -279,6 +321,7 @@ export function telegramAdmin(o: { token: string; fetch?: typeof fetch; baseUrl?
   }
 
   return {
+    call,
     async me(): Promise<{ username: string; topics: boolean }> {
       const result = await call("getMe", {});
       if (!isRecord(result) || typeof result.username !== "string" || result.username.length === 0) {
@@ -286,12 +329,25 @@ export function telegramAdmin(o: { token: string; fetch?: typeof fetch; baseUrl?
       }
       return { username: result.username, topics: result.has_topics_enabled === true };
     },
+    async enableTopics(): Promise<boolean> {
+      try {
+        await call("setMySettings", {
+          has_topics_enabled: true,
+          allows_users_to_create_topics: false,
+          can_join_groups: false,
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof VendorError && error.code !== "vendor_unavailable") return false;
+        throw error;
+      }
+    },
     async setWebhook(url: string, secret: string): Promise<void> {
       await call("setWebhook", {
         url,
         secret_token: secret,
         max_connections: 100,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       });
     },
     async deleteWebhook(): Promise<void> {
@@ -364,6 +420,8 @@ export function telegramWebhook(o: {
     lastSeen(machine: string): number | null;
   };
   notify: (route: Route, text: string) => Promise<void>;
+  /** Answers the updates that link a chat, and gives null for every other. */
+  linking?: { handle(update: Record<string, unknown>): Promise<number | null> };
   now?: () => number;
   log?: Logger;
 }): { handle(secretHeader: string | undefined, body: Record<string, unknown>): Promise<number> } {
@@ -403,6 +461,9 @@ export function telegramWebhook(o: {
     if (!isRecord(body)) return 200;
     const updateId = body.update_id;
     if (typeof updateId !== "number" || !Number.isSafeInteger(updateId) || updateId < 0) return 200;
+
+    const linked = await o.linking?.handle(body);
+    if (typeof linked === "number") return linked;
 
     const message = body.message;
     if (!isRecord(message)) return 200;

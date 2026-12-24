@@ -3,7 +3,7 @@
 // answer carries refs instead of the vendor's ids.
 
 import { type RelayVendor, VendorError } from "./server.js";
-import type { Address, Route, RouteStore } from "./store.js";
+import { type Address, type Route, type RouteStore, StoreError } from "./store.js";
 import type { Vault } from "./vault.js";
 
 export interface ApiResult {
@@ -88,9 +88,71 @@ function replaceVendorIds(value: unknown, refs: Map<string, string>): unknown {
   return visit(value);
 }
 
-export function guardedVendor(o: { store: RouteStore; vault: Vault; apis: Record<string, ChannelApi> }): RelayVendor {
+function onlyString(args: Record<string, unknown>, key: string, max: number): string {
+  const value = args[key];
+  if (typeof value !== "string" || value.length < 1 || value.length > max) throw new VendorError("invalid");
+  return value;
+}
+
+/** The operations that make and remove routes, which a vendor's api never sees. */
+async function routeOperation(
+  store: RouteStore,
+  api: ChannelApi,
+  route: Route,
+  kind: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  try {
+    if (kind === "topic.open") {
+      const assistant = onlyString(args, "assistant", 128);
+      const name = onlyString(args, "name", 128);
+      const open = store.chatRoutes(route).find((other) => other.assistant === assistant);
+      if (open) return { route: open.route };
+      const { result } = await api.perform({ address: route.address, kind, args: { name } }, signal);
+      const added = await store.addRoute({
+        machine: route.machine,
+        person: route.person,
+        assistant,
+        language: route.language,
+        address: { ...route.address, topic: String(result.thread) },
+      });
+      return { route: added.route };
+    }
+    if (kind === "topic.close") {
+      if (route.assistant === "") throw new VendorError("invalid");
+      try {
+        await api.perform({ address: route.address, kind, args: {} }, signal);
+      } catch (error) {
+        // The person deleted the topic, or blocked the bot: there is nothing left to close.
+        if (!(error instanceof VendorError) || !["topic_gone", "blocked"].includes(error.code)) throw error;
+      }
+      await store.removeRoute(route.machine, route.route);
+      return {};
+    }
+    if (kind === "unlink") {
+      for (const other of store.chatRoutes(route)) await store.removeRoute(other.machine, other.route);
+      return {};
+    }
+    return null;
+  } catch (error) {
+    if (error instanceof StoreError) throw new VendorError(error.code);
+    throw error;
+  }
+}
+
+export function guardedVendor(o: {
+  store: RouteStore;
+  vault: Vault;
+  apis: Record<string, ChannelApi>;
+  link?: (request: { machine: string; kind: string; args: Record<string, unknown> }) => Promise<unknown>;
+}): RelayVendor {
   return {
     async perform(request, signal): Promise<unknown> {
+      if (request.kind.startsWith("link.")) {
+        if (!o.link) throw new VendorError("unknown_kind");
+        return o.link(request);
+      }
       const route = o.store.get(request.route);
       if (!route || route.machine !== request.machine) {
         throw new VendorError("route_refused");
@@ -102,6 +164,9 @@ export function guardedVendor(o: { store: RouteStore; vault: Vault; apis: Record
       if (Object.hasOwn(request.args, "message") || Object.hasOwn(request.args, "file")) {
         throw new VendorError("invalid");
       }
+
+      const done = await routeOperation(o.store, api, route, request.kind, request.args, signal);
+      if (done !== null) return done;
 
       const args: Record<string, unknown> = { ...request.args };
       openRef(o.vault, args, "message_ref", "message", route);

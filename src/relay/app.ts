@@ -7,6 +7,7 @@ import { Pool } from "pg";
 import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
+import { linkOperations, telegramLinking } from "./linking.js";
 import { RelayServer, type RelayTimings, VendorError } from "./server.js";
 import type { RelaySettings } from "./settings.js";
 import { RouteStore, StoreError } from "./store.js";
@@ -185,8 +186,8 @@ function storeErrorAnswer(error: unknown): { status: number; error: string } | n
       return { status: 404, error: "unknown_route" };
     case "taken":
       return { status: 409, error: "taken" };
-    case "invalid_code":
-      return { status: 400, error: "invalid_code" };
+    case "invalid_link":
+      return { status: 400, error: "invalid_link" };
   }
   return null;
 }
@@ -295,7 +296,12 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       copy: settings.copy,
       directory: store,
       routes: store,
-      vendor: guardedVendor({ store, vault, apis }),
+      vendor: guardedVendor({
+        store,
+        vault,
+        apis,
+        link: linkOperations({ store, bot: () => store.channel("telegram")?.bot ?? null }),
+      }),
       timings: options.timings,
       pacer: {
         callsPerSecond: PACER_CALLS_PER_SECOND,
@@ -331,6 +337,19 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         const signal = AbortSignal.timeout(10_000);
         await api.perform({ address: route.address, kind: "send", args: { text } }, signal);
       },
+      linking: telegramLinking({
+        store,
+        linked: (chat) => store.hasChat("telegram", chat),
+        call: (method, body) => {
+          const token = store.channel("telegram")?.token;
+          if (token === undefined) throw new VendorError("not_configured");
+          return telegramAdmin({
+            token,
+            ...(options.telegramBaseUrl !== undefined ? { baseUrl: options.telegramBaseUrl } : {}),
+          }).call(method, body);
+        },
+        log,
+      }),
       log,
     });
 
@@ -614,6 +633,8 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
           let me: { username: string; topics: boolean };
           try {
             me = await admin.me();
+            // A topic for each assistant is how the bot works, so nobody has to switch it on at @BotFather.
+            if (!me.topics) me = { ...me, topics: await admin.enableTopics() };
           } catch (error) {
             if (error instanceof VendorError && error.code === "refused") {
               sendJson(res, 400, { error: "refused" });

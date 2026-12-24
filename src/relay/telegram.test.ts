@@ -779,7 +779,7 @@ describe("telegramAdmin", () => {
         url: "https://relay.example.org/hooks/telegram",
         secret_token: SECRET,
         max_connections: 100,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       });
       const del = fake.requests[1]!;
       expect(del.path).toBe(`/bot${TOKEN}/deleteWebhook`);
@@ -809,11 +809,11 @@ describe("telegramAdmin", () => {
     expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("throws refused for 401 and 404 and vendor_unavailable for anything else, never the token", async () => {
+  it("throws refused for 401 and 404, rejected for 400 and vendor_unavailable for anything else, never the token", async () => {
     const cases: Array<{ status: number; body: unknown; contentType?: string; code: string }> = [
       { status: 401, body: telegramError(401, `Unauthorized ${DESCRIPTION}`), code: "refused" },
       { status: 404, body: telegramError(404, `Not Found ${DESCRIPTION}`), code: "refused" },
-      { status: 400, body: telegramError(400, `Bad Request ${DESCRIPTION}`), code: "vendor_unavailable" },
+      { status: 400, body: telegramError(400, `Bad Request ${DESCRIPTION}`), code: "rejected" },
       { status: 429, body: telegramError(429, `Too Many Requests ${DESCRIPTION}`), code: "vendor_unavailable" },
       { status: 500, body: telegramError(500, `Internal ${DESCRIPTION}`), code: "vendor_unavailable" },
       {

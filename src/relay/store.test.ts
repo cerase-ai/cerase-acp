@@ -200,7 +200,14 @@ describe("RouteStore", () => {
       language: "en",
       address: planted,
     });
-    const code = await store.makeCode({ machine: "leak-m1", person: "alice", channel: "telegram" });
+    const { link, code } = await store.startLink({
+      machine: "leak-m1",
+      person: "alice",
+      channel: "telegram",
+      language: "en",
+    });
+    await store.openLink("telegram", code, chat);
+    await store.answerLink("telegram", link, chat, "PLANTED_ACCOUNT_NAME_1a2b");
     rememberCode(code);
 
     const rows = await pg.allRowsAsText();
@@ -209,6 +216,7 @@ describe("RouteStore", () => {
       { label: "workspace id", value: workspace },
       { label: "chat id", value: chat },
       { label: "topic id", value: topic },
+      { label: "account name", value: "PLANTED_ACCOUNT_NAME_1a2b" },
       { label: "link code", value: code },
       { label: "link code bytes", value: Buffer.from(code, "base64url") },
     ];
@@ -373,42 +381,33 @@ describe("RouteStore", () => {
     cleanups.push(() => store.close());
     await store.addMachine({ machine: "code-m1", company: "co" });
 
-    const code = await store.makeCode({ machine: "code-m1", person: "alice", channel: "telegram" });
-    rememberCode(code);
-    expect(code).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const start = async () => {
+      const started = await store.startLink({
+        machine: "code-m1",
+        person: "alice",
+        channel: "telegram",
+        language: "en",
+      });
+      rememberCode(started.code);
+      return started;
+    };
+    const first = await start();
+    expect(first.code).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(await store.openLink("slack", first.code, "chat-1")).toBeNull();
+    const opened = { link: first.link, company: "co", language: "en" };
+    expect(await store.openLink("telegram", first.code, "chat-1")).toEqual(opened);
+    expect(await store.openLink("telegram", first.code, "chat-1")).toEqual(opened);
+    expect(await store.openLink("telegram", first.code, "chat-2")).toBeNull();
 
-    const wrongChannel = await captureStoreError(store.useCode("slack", code));
-    expect(wrongChannel.code).toBe("invalid_code");
-    expect(wrongChannel.message).not.toContain(code);
-
-    expect(await store.useCode("telegram", code)).toEqual({ machine: "code-m1", person: "alice" });
-    const usedAgain = await captureStoreError(store.useCode("telegram", code));
-    expect(usedAgain.code).toBe("invalid_code");
-    expect(usedAgain.message).not.toContain(code);
-
-    const expiring = await store.makeCode({ machine: "code-m1", person: "bob", channel: "telegram" });
-    rememberCode(expiring);
+    const expiring = await start();
     await expireLinkCodes(pg, 11);
-    const expired = await captureStoreError(store.useCode("telegram", expiring));
-    expect(expired.code).toBe("invalid_code");
-    expect(expired.message).not.toContain(expiring);
+    expect(await store.openLink("telegram", expiring.code, "chat-1")).toBeNull();
 
-    const burst = await store.makeCode({ machine: "code-m1", person: "carol", channel: "telegram" });
-    rememberCode(burst);
-    const results = await Promise.allSettled(Array.from({ length: 20 }, () => store.useCode("telegram", burst)));
-    const fulfilled = results.filter((result) => result.status === "fulfilled");
-    const rejected = results.filter((result) => result.status === "rejected");
-    expect(fulfilled).toHaveLength(1);
-    expect(rejected).toHaveLength(19);
-    for (const result of rejected) {
-      const reason = (result as PromiseRejectedResult).reason;
-      expect(reason).toBeInstanceOf(StoreError);
-      expect((reason as StoreError).code).toBe("invalid_code");
-    }
-    expect((fulfilled[0] as PromiseFulfilledResult<{ machine: string; person: string }>).value).toEqual({
-      machine: "code-m1",
-      person: "carol",
-    });
+    const burst = await start();
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, index) => store.openLink("telegram", burst.code, `chat-${index}`)),
+    );
+    expect(results.filter((result) => result !== null)).toHaveLength(1);
   });
 
   it("refuses a key id that another machine holds, and counts in the log the routes its keys cannot open", async () => {
@@ -484,8 +483,18 @@ describe("RouteStore", () => {
       language: "en",
       address: addr2,
     });
-    const code1 = await store1.makeCode({ machine: "remove-m1", person: "alice", channel: "telegram" });
-    const code2 = await store1.makeCode({ machine: "remove-m2", person: "bob", channel: "telegram" });
+    const { code: code1 } = await store1.startLink({
+      machine: "remove-m1",
+      person: "alice",
+      channel: "telegram",
+      language: "en",
+    });
+    const { code: code2 } = await store1.startLink({
+      machine: "remove-m2",
+      person: "bob",
+      channel: "telegram",
+      language: "en",
+    });
     rememberCode(code1);
     rememberCode(code2);
 

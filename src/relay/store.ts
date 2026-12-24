@@ -27,7 +27,7 @@ export interface Route {
 
 export type ChannelCredentials = Record<string, string>;
 
-export type StoreErrorCode = "unavailable" | "taken" | "unknown_machine" | "unknown_route" | "invalid_code";
+export type StoreErrorCode = "unavailable" | "taken" | "unknown_machine" | "unknown_route" | "invalid_link";
 
 export class StoreError extends Error {
   readonly code: StoreErrorCode;
@@ -62,6 +62,9 @@ interface RouteRow {
   lookup: string;
   seal: string;
 }
+
+/** Starts the topic of a base route when another machine already holds the chat. No vendor id looks like it. */
+export const SECOND_MACHINE = "+";
 
 const DEFAULT_RELOAD_MS = 20000;
 const NOTIFY_CHANNEL = "cerase_relay_changes";
@@ -118,7 +121,21 @@ const MIGRATIONS: string[] = [
     seal text NOT NULL
   );
   `,
+  `
+  DELETE FROM link_codes;
+  ALTER TABLE link_codes
+    DROP COLUMN used,
+    ADD COLUMN link text NOT NULL UNIQUE,
+    ADD COLUMN language text NOT NULL,
+    ADD COLUMN chat_lookup text,
+    ADD COLUMN chat_seal text,
+    ADD COLUMN name_seal text;
+  `,
 ];
+
+function hashOf(code: string): string {
+  return createHash("sha256").update(code, "utf8").digest("hex");
+}
 
 function emptyMemory(): MemoryState {
   return {
@@ -445,29 +462,157 @@ export class RouteStore implements KeyDirectory, RouteTable {
     return this.memory.routes.get(route)?.machine ?? null;
   }
 
-  async makeCode(c: { machine: string; person: string; channel: string }): Promise<string> {
+  /** A new link for this person, which voids the one they had open on that channel. */
+  async startLink(l: {
+    machine: string;
+    person: string;
+    channel: string;
+    language: string;
+  }): Promise<{ link: string; code: string; expiresAt: number }> {
+    const link = randomBytes(18).toString("base64url");
     const code = randomBytes(32).toString("base64url");
-    const hash = createHash("sha256").update(code, "utf8").digest("hex");
-    await this.query(
-      `INSERT INTO link_codes (code_hash, machine, person, channel, expires_at)
-       VALUES ($1, $2, $3, $4, now() + interval '10 minutes')`,
-      [hash, c.machine, c.person, c.channel],
-    );
-    return code;
+    const row = await this.mutate(async (client) => {
+      await client.query("DELETE FROM link_codes WHERE machine = $1 AND person = $2 AND channel = $3", [
+        l.machine,
+        l.person,
+        l.channel,
+      ]);
+      const result = await client.query<{ expires_at: Date }>(
+        `INSERT INTO link_codes (link, code_hash, machine, person, channel, language, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '10 minutes')
+         RETURNING expires_at`,
+        [link, hashOf(code), l.machine, l.person, l.channel, l.language],
+      );
+      return result.rows[0]!;
+    }, false);
+    return { link, code, expiresAt: row.expires_at.getTime() };
   }
 
-  async useCode(channel: string, code: string): Promise<{ machine: string; person: string }> {
-    const hash = createHash("sha256").update(code, "utf8").digest("hex");
-    const result = await this.query<{ machine: string; person: string }>(
+  /** Bind the code to the first chat that opens it. The same chat may open it again; any other gets null. */
+  async openLink(
+    channel: string,
+    code: string,
+    chat: string,
+  ): Promise<{ link: string; company: string; language: string } | null> {
+    const lookup = this.chatLookup(channel, chat);
+    const hash = hashOf(code);
+    const result = await this.query<{ link: string; company: string; language: string }>(
       `UPDATE link_codes
-       SET used = true
-       WHERE code_hash = $1 AND channel = $2 AND used = false AND expires_at > now()
-       RETURNING machine, person`,
-      [hash, channel],
+       SET chat_lookup = $1, chat_seal = $2
+       FROM machines
+       WHERE machines.machine = link_codes.machine AND code_hash = $3 AND channel = $4 AND expires_at > now()
+         AND (chat_lookup IS NULL OR chat_lookup = $1)
+       RETURNING link, company, language`,
+      [lookup, this.vault.seal(chat, ["link_codes", hash, "chat"]), hash, channel],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  async answerLink(channel: string, link: string, chat: string, name: string): Promise<{ language: string } | null> {
+    const result = await this.query<{ language: string }>(
+      `UPDATE link_codes
+       SET name_seal = $1
+       WHERE link = $2 AND channel = $3 AND chat_lookup = $4 AND expires_at > now()
+       RETURNING language`,
+      [this.vault.seal(name, ["link_codes", link, "name"]), link, channel, this.chatLookup(channel, chat)],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  async refuseLink(channel: string, link: string, chat: string): Promise<{ language: string } | null> {
+    const result = await this.query<{ language: string }>(
+      "DELETE FROM link_codes WHERE link = $1 AND channel = $2 AND chat_lookup = $3 RETURNING language",
+      [link, channel, this.chatLookup(channel, chat)],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  async linkState(
+    machine: string,
+    link: string,
+  ): Promise<{ state: "waiting" | "opened" | "answered" | "gone"; name?: string }> {
+    const result = await this.query<{ chat_lookup: string | null; name_seal: string | null }>(
+      "SELECT chat_lookup, name_seal FROM link_codes WHERE link = $1 AND machine = $2 AND expires_at > now()",
+      [link, machine],
     );
     const row = result.rows[0];
-    if (!row) throw new StoreError("invalid_code");
-    return { machine: row.machine, person: row.person };
+    if (!row) return { state: "gone" };
+    if (row.name_seal !== null) {
+      return { state: "answered", name: this.vault.unseal(row.name_seal, ["link_codes", link, "name"]) ?? "" };
+    }
+    return { state: row.chat_lookup === null ? "waiting" : "opened" };
+  }
+
+  /** Give the answered chat its route and spend the link. */
+  async finishLink(machine: string, link: string): Promise<string> {
+    const result = await this.query<{
+      code_hash: string;
+      person: string;
+      language: string;
+      channel: string;
+      chat_seal: string;
+    }>(
+      `SELECT code_hash, person, language, channel, chat_seal FROM link_codes
+       WHERE link = $1 AND machine = $2 AND name_seal IS NOT NULL AND expires_at > now()`,
+      [link, machine],
+    );
+    const row = result.rows[0];
+    const chat = row ? this.vault.unseal(row.chat_seal, ["link_codes", row.code_hash, "chat"]) : null;
+    if (!row || chat === null) throw new StoreError("invalid_link");
+
+    const here = [...this.memory.routes.values()].filter(
+      (route) => route.machine === machine && route.channel === row.channel && route.address.chat === chat,
+    );
+    if (here.some((route) => route.person !== row.person)) throw new StoreError("taken");
+    const route = await this.addBaseRoute(machine, row.person, row.language, row.channel, chat);
+    await this.dropLink(machine, link);
+    return route.route;
+  }
+
+  async dropLink(machine: string, link: string): Promise<void> {
+    await this.query("DELETE FROM link_codes WHERE link = $1 AND machine = $2", [link, machine]);
+  }
+
+  /** The route a chat has outside its topics: the first machine takes the chat itself, any other a name of its own. */
+  private async addBaseRoute(
+    machine: string,
+    person: string,
+    language: string,
+    channel: string,
+    chat: string,
+  ): Promise<Route> {
+    const add = (topic: string): Promise<Route> =>
+      this.addRoute({ machine, person, assistant: "", language, address: { channel, workspace: "", chat, topic } });
+    try {
+      return await add("");
+    } catch (error) {
+      if (!(error instanceof StoreError) || error.code !== "taken") throw error;
+      return add(`${SECOND_MACHINE}${machine}`);
+    }
+  }
+
+  /** Every route this machine has in the same chat. */
+  chatRoutes(route: Route): Route[] {
+    return [...this.memory.routes.values()]
+      .filter(
+        (other) =>
+          other.machine === route.machine &&
+          other.channel === route.channel &&
+          other.address.workspace === route.address.workspace &&
+          other.address.chat === route.address.chat,
+      )
+      .map(cloneRoute);
+  }
+
+  hasChat(channel: string, chat: string): boolean {
+    for (const route of this.memory.routes.values()) {
+      if (route.channel === channel && route.address.chat === chat) return true;
+    }
+    return false;
+  }
+
+  private chatLookup(channel: string, chat: string): string {
+    return this.vault.lookup(["link", channel, chat]);
   }
 
   onRemoved(listener: (machine: string, keyId: string | null) => void): void {
@@ -677,7 +822,7 @@ export class RouteStore implements KeyDirectory, RouteTable {
           "relay store cannot open channels with its seal key",
         );
       }
-      await client.query("DELETE FROM link_codes WHERE used = true OR expires_at <= now()");
+      await client.query("DELETE FROM link_codes WHERE expires_at <= now()");
       return next;
     } catch (error) {
       failed = true;
