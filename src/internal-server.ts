@@ -60,6 +60,7 @@ import { makeLogger } from "./logger.js";
 import { isNoSharedServer } from "./no-shared-server.js";
 import { NoteCoalescer } from "./note-coalescer.js";
 import { parseNoticeRef, parsePlatformNotice } from "./platform-notice.js";
+import type { RelayStatus } from "./relay/link.js";
 
 const logger = makeLogger("cerase-acp.internal-server");
 
@@ -223,6 +224,11 @@ export interface InternalServerOptions {
    * compared with the file from outside the container.
    */
   getSessionLimits?: () => Record<string, number>;
+  /**
+   * The relay link's status, served as the additive `relay` block of
+   * `GET /internal/status`.
+   */
+  getRelayStatus?: () => RelayStatus;
   /**
    * Gate the inject endpoint on the agent's allowlist.
    * Without it, an internal-secret holder could deliver arbitrary text to
@@ -497,11 +503,13 @@ async function handleRequest(
       return;
     }
     const agents = opts.getAgentStatus ? opts.getAgentStatus() : [];
+    const relay = opts.getRelayStatus ? opts.getRelayStatus() : { configured: false, copies: [] };
     // The `inject` block reports the detached inject turns; the
     // control-plane's BridgeStatusClient reads its last_failure.
     sendJson(res, 200, {
       agents,
       inject: injects.snapshot(),
+      relay,
       ...(opts.getSessionLimits ? { session: opts.getSessionLimits() } : {}),
     });
     return;

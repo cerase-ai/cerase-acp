@@ -51,6 +51,7 @@ import {
 } from "./platform-notices.js";
 import { grantReachableHosts } from "./reachable-hosts.js";
 import { fetchRecentConversation } from "./recent-conversation.js";
+import { type RelayLink, startRelayLink } from "./relay/link.js";
 import { SessionManager } from "./session-manager.js";
 import { fetchSessionSummary, postSessionSummary } from "./session-summary.js";
 import { startTestInjectionServer, type TestInjectionServer } from "./test-injection.js";
@@ -299,6 +300,18 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
   // across a restart of its own. Unset outside the image, which keeps all of
   // it in memory.
   const stateDir = process.env.CERASE_ACP_STATE_DIR;
+  let relayLink: RelayLink | undefined;
+  if (stateDir) {
+    try {
+      relayLink = startRelayLink({
+        dir: process.env.CERASE_RELAY_DIR ?? "/etc/cerase-relay",
+        stateDir,
+        log: logger,
+      });
+    } catch (err) {
+      logger.error({ err }, "relay link failed to start");
+    }
+  }
   const sessionManager = new SessionManager(config, undefined, { stateDir });
   // Messages that arrive while the bridge stops, kept for the next one.
   const pendingMessages = new PendingMessages(stateDir);
@@ -1184,6 +1197,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
       finalRetryDelayMs: Number(process.env.CERASE_ACP_SCHEDULED_FINAL_RETRY_MS ?? "600000"),
       getAgentStatus,
       getSessionLimits: () => sessionManager.sessionLimits(),
+      getRelayStatus: () => relayLink?.status() ?? { configured: false, copies: [] },
       // Gate inject on the agent's allowlist (unknown agent → reject).
       isAllowed: (agentId, userId) => {
         try {
@@ -1411,6 +1425,7 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
       endSessions: () => sessionManager.shutdown(),
     });
     await reloading;
+    if (relayLink) await relayLink.stop();
     await Promise.allSettled(Array.from(adapters.values()).map((a) => a.stop()));
     if (testServer) await testServer.close();
     if (internalServer) await internalServer.close();

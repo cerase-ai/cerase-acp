@@ -602,7 +602,40 @@ describe("internal-server /internal/status", () => {
     expect(await resp.json()).toEqual({
       agents: liveAgents,
       inject: { in_flight: 0, succeeded: 0, failed: 0, last_failure: null },
+      relay: { configured: false, copies: [] },
     });
+  });
+
+  it("reports the relay block from the wired link status", async () => {
+    await server.close();
+    const relayStatus = {
+      configured: true,
+      copies: [
+        { name: "a", connected: true },
+        { name: "b", connected: false },
+      ],
+    };
+    server = await startInternalServer({
+      dispatcher: makeFakeDispatcher().dispatcher,
+      internalSecret: SECRET,
+      port: 0,
+      host: "127.0.0.1",
+      getAgentStatus: () => liveAgents,
+      getRelayStatus: () => relayStatus,
+    });
+    base = `http://127.0.0.1:${server.port()}`;
+    const resp = await getStatus();
+    expect(resp.status).toBe(200);
+    const body = (await resp.json()) as { relay?: unknown; agents?: unknown };
+    expect(body.relay).toEqual(relayStatus);
+    expect(body.agents).toEqual(liveAgents);
+  });
+
+  it("reports relay as unconfigured with no copies when no link is wired", async () => {
+    const resp = await getStatus();
+    expect(resp.status).toBe(200);
+    const body = (await resp.json()) as { relay?: unknown };
+    expect(body.relay).toEqual({ configured: false, copies: [] });
   });
 
   it("reports an empty set when no agent is attached (the agents.yaml-blanked incident)", async () => {

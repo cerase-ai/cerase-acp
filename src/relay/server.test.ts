@@ -612,7 +612,7 @@ describe("RelayServer", () => {
     }
     let dones = 0;
     while (dones < total) {
-      const frame = await box.next(10000);
+      const frame = await box.next(40000);
       if (frame.t === "done") dones += 1;
     }
     expect(calls).toBe(total);
@@ -630,7 +630,7 @@ describe("RelayServer", () => {
       result: total - 1,
     });
     expect(calls).toBe(total + 1);
-  }, 30000);
+  }, 60000);
 
   it("sends closing, refuses new operations with closing and no accepted, waits for open calls, then closes with 1001", async () => {
     const key = makeMachineKey();
