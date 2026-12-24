@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { Pool } from "pg";
 import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
+import { fileTransfers } from "./files.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
 import { linkOperations, telegramLinking } from "./linking.js";
 import { RelayServer, type RelayTimings, VendorError } from "./server.js";
@@ -33,6 +34,7 @@ export interface StartRelayOptions {
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_HOOK_BODY_BYTES = 256 * 1024;
 const HTTP_TIMEOUT_MS = 10_000;
+const FILE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_RELOAD_MS = 20_000;
 const ADMIN_PREFIX = "Bearer ";
 const TELEGRAM_TOKEN_PATTERN = /^[0-9]{5,20}:[A-Za-z0-9_-]{30,100}$/;
@@ -284,11 +286,12 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
     await refreshMachines();
 
     const expectedTokenDigest = createHash("sha256").update(settings.adminToken, "utf8").digest();
+    const telegramToken = (): string | null => {
+      const channel = store.channel("telegram");
+      return channel !== null && typeof channel.token === "string" ? channel.token : null;
+    };
     const defaultTelegramApi = telegramApi({
-      token: () => {
-        const channel = store.channel("telegram");
-        return channel !== null && typeof channel.token === "string" ? channel.token : null;
-      },
+      token: telegramToken,
       ...(options.telegramBaseUrl !== undefined ? { baseUrl: options.telegramBaseUrl } : {}),
     });
     const apis: Record<string, ChannelApi> = { telegram: defaultTelegramApi, ...(options.apis ?? {}) };
@@ -313,6 +316,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         },
         priorityOf: (request) => {
           if (request.kind === "typing") return "typing";
+          if (request.kind === "file.send") return "answer";
           if (request.kind === "send" && request.args.silent !== true) return "answer";
           return "status";
         },
@@ -361,6 +365,14 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       currentRelay.disconnect(machine, keyId ?? undefined);
     });
 
+    const files = fileTransfers({
+      vault,
+      store,
+      token: telegramToken,
+      baseUrl: options.telegramBaseUrl,
+      log,
+    });
+
     async function handlePublic(req: IncomingMessage, res: ServerResponse): Promise<void> {
       let pathname: string;
       try {
@@ -376,6 +388,18 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         else sendJson(res, 200, { status: "ok" });
         return;
       }
+      if (pathname === "/files") {
+        if (draining) {
+          res.setHeader("connection", "close");
+          sendJson(res, 503, { error: "busy" });
+          return;
+        }
+        await files.handle(req, res);
+        return;
+      }
+      // Only a file may take longer than this to arrive.
+      const late = setTimeout(() => req.destroy(), HTTP_TIMEOUT_MS);
+      req.once("close", () => clearTimeout(late));
       if (pathname === "/hooks/telegram") {
         if (req.method !== "POST") {
           req.resume();
@@ -717,7 +741,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
     });
     adminServer = adminHttp;
 
-    publicHttp.requestTimeout = HTTP_TIMEOUT_MS;
+    publicHttp.requestTimeout = FILE_TIMEOUT_MS;
     publicHttp.headersTimeout = HTTP_TIMEOUT_MS;
     adminHttp.requestTimeout = HTTP_TIMEOUT_MS;
     adminHttp.headersTimeout = HTTP_TIMEOUT_MS;

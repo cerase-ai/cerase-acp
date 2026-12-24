@@ -10,7 +10,7 @@ import { type DeliveryResult, VendorError } from "./server.js";
 import { type Address, type Route, SECOND_MACHINE } from "./store.js";
 import type { Vault } from "./vault.js";
 
-const DEFAULT_BASE_URL = "https://api.telegram.org";
+export const DEFAULT_BASE_URL = "https://api.telegram.org";
 const MAX_TEXT_UNITS = 4096;
 const MAX_TOPIC_NAME = 128;
 const TOPIC_METHODS: Record<string, string> = {
@@ -105,7 +105,7 @@ function replyMarkup(buttons: Button[]): Record<string, unknown> {
 }
 
 /** Outside a topic the chat itself is written to, also by a second machine whose base route has a name of its own. */
-function threadOf(address: Address): { message_thread_id?: number } {
+export function threadOf(address: Address): { message_thread_id?: number } {
   return address.topic === "" || address.topic.startsWith(SECOND_MACHINE)
     ? {}
     : { message_thread_id: Number(address.topic) };
@@ -177,6 +177,11 @@ function buildTyping(address: Address, args: Args): BuiltCall {
   return { method: "sendChatAction", body };
 }
 
+function buildGetFile(args: Args): BuiltCall {
+  if (!onlyKeys(args, ["file"])) invalid();
+  return { method: "getFile", body: { file_id: validString(args.file) } };
+}
+
 function buildCall(kind: string, address: Address, args: Args): BuiltCall {
   switch (kind) {
     case "send":
@@ -187,6 +192,8 @@ function buildCall(kind: string, address: Address, args: Args): BuiltCall {
       return buildDelete(address, args);
     case "typing":
       return buildTyping(address, args);
+    case "file.get":
+      return buildGetFile(args);
     case "topic.open":
     case "topic.rename":
     case "topic.close":
@@ -194,6 +201,70 @@ function buildCall(kind: string, address: Address, args: Args): BuiltCall {
     default:
       throw new VendorError("unknown_kind");
   }
+}
+
+/** What a Bot API answer means: a result without Telegram's own data, or a refusal. */
+export function readTelegramAnswer(kind: string, status: number, raw: string): ApiResult {
+  let parsed: unknown;
+  let isJson = false;
+  try {
+    parsed = JSON.parse(raw);
+    isJson = true;
+  } catch {
+    parsed = undefined;
+  }
+
+  if (isJson && isRecord(parsed) && parsed.ok === true) {
+    if (kind === "send") {
+      // Telegram answers with the chat and its names; the machine gets the message's id alone.
+      const id = isRecord(parsed.result) ? parsed.result.message_id : undefined;
+      if (typeof id !== "number") return { result: {} };
+      return { result: { message_id: id }, messages: [String(id)] };
+    }
+    if (kind === "topic.open") {
+      const thread = isRecord(parsed.result) ? parsed.result.message_thread_id : undefined;
+      if (typeof thread !== "number") throw new VendorError("vendor_unavailable");
+      return { result: { thread } };
+    }
+    if (kind === "file.get") {
+      const path = isRecord(parsed.result) ? parsed.result.file_path : undefined;
+      if (typeof path !== "string") throw new VendorError("vendor_unavailable");
+      return { result: { path } };
+    }
+    return { result: {} };
+  }
+
+  let code = status;
+  let description = "";
+  let parameters: Record<string, unknown> | undefined;
+  if (isJson && isRecord(parsed)) {
+    if (typeof parsed.error_code === "number") code = parsed.error_code;
+    if (typeof parsed.description === "string") description = parsed.description;
+    if (isRecord(parsed.parameters)) parameters = parsed.parameters;
+  }
+
+  if (code === 429) {
+    const seconds = parameters?.retry_after;
+    const retryAfterMs = typeof seconds === "number" && Number.isFinite(seconds) ? seconds * 1000 : 1000;
+    throw new VendorError("rate_limited", { retryAfterMs, scope: "chat" });
+  }
+  if (code === 400) {
+    if (kind === "edit" && /message is not modified/i.test(description)) {
+      return { result: {} };
+    }
+    if (kind === "file.get" && /too big/i.test(description)) throw new VendorError("too_large");
+    if (/button|url/i.test(description)) throw new VendorError("button_refused");
+    if (/message to (edit|delete) not found|message can't be (edited|deleted)/i.test(description)) {
+      throw new VendorError("message_gone");
+    }
+    if (/message thread not found|topic/i.test(description)) throw new VendorError("topic_gone");
+    throw new VendorError("refused");
+  }
+  if (code === 403) throw new VendorError("blocked");
+  if (code === 401 || code === 404) throw new VendorError("not_configured");
+  if (code === 413) throw new VendorError("too_large");
+  if (code >= 400 && code < 500) throw new VendorError("refused");
+  throw new VendorError("vendor_unavailable");
 }
 
 export function telegramApi(o: { token: () => string | null; fetch?: typeof fetch; baseUrl?: string }): ChannelApi {
@@ -221,60 +292,7 @@ export function telegramApi(o: { token: () => string | null; fetch?: typeof fetc
         throw new VendorError("vendor_unavailable");
       }
 
-      let parsed: unknown;
-      let isJson = false;
-      try {
-        parsed = JSON.parse(raw);
-        isJson = true;
-      } catch {
-        parsed = undefined;
-      }
-
-      if (isJson && isRecord(parsed) && parsed.ok === true) {
-        if (request.kind === "send") {
-          // Telegram answers with the chat and its names; the machine gets the message's id alone.
-          const id = isRecord(parsed.result) ? parsed.result.message_id : undefined;
-          if (typeof id !== "number") return { result: {} };
-          return { result: { message_id: id }, messages: [String(id)] };
-        }
-        if (request.kind === "topic.open") {
-          const thread = isRecord(parsed.result) ? parsed.result.message_thread_id : undefined;
-          if (typeof thread !== "number") throw new VendorError("vendor_unavailable");
-          return { result: { thread } };
-        }
-        return { result: {} };
-      }
-
-      let code = status;
-      let description = "";
-      let parameters: Record<string, unknown> | undefined;
-      if (isJson && isRecord(parsed)) {
-        if (typeof parsed.error_code === "number") code = parsed.error_code;
-        if (typeof parsed.description === "string") description = parsed.description;
-        if (isRecord(parsed.parameters)) parameters = parsed.parameters;
-      }
-
-      if (code === 429) {
-        const seconds = parameters?.retry_after;
-        const retryAfterMs = typeof seconds === "number" && Number.isFinite(seconds) ? seconds * 1000 : 1000;
-        throw new VendorError("rate_limited", { retryAfterMs, scope: "chat" });
-      }
-      if (code === 400) {
-        if (request.kind === "edit" && /message is not modified/i.test(description)) {
-          return { result: {} };
-        }
-        if (/button|url/i.test(description)) throw new VendorError("button_refused");
-        if (/message to (edit|delete) not found|message can't be (edited|deleted)/i.test(description)) {
-          throw new VendorError("message_gone");
-        }
-        if (/message thread not found|topic/i.test(description)) throw new VendorError("topic_gone");
-        throw new VendorError("refused");
-      }
-      if (code === 403) throw new VendorError("blocked");
-      if (code === 401 || code === 404) throw new VendorError("not_configured");
-      if (code === 413) throw new VendorError("too_large");
-      if (code >= 400 && code < 500) throw new VendorError("refused");
-      throw new VendorError("vendor_unavailable");
+      return readTelegramAnswer(request.kind, status, raw);
     },
   };
 }

@@ -4,6 +4,7 @@
 
 import { type RelayVendor, VendorError } from "./server.js";
 import { type Address, type Route, type RouteStore, StoreError } from "./store.js";
+import { downloadTicket, uploadTicket } from "./tickets.js";
 import type { Vault } from "./vault.js";
 
 export interface ApiResult {
@@ -168,11 +169,16 @@ export function guardedVendor(o: {
       const done = await routeOperation(o.store, api, route, request.kind, request.args, signal);
       if (done !== null) return done;
 
+      if (request.kind === "file.send") return { ticket: uploadTicket(o.vault, route, request.args) };
+
       const args: Record<string, unknown> = { ...request.args };
       openRef(o.vault, args, "message_ref", "message", route);
       openRef(o.vault, args, "file_ref", "file", route);
 
       const response = await api.perform({ address: route.address, kind: request.kind, args }, signal);
+      if (request.kind === "file.get") {
+        return { ticket: downloadTicket(o.vault, route, String(response.result.path)) };
+      }
       const messages = response.messages ?? [];
       const files = response.files ?? [];
       const messageRefs = messages.map((id) => o.vault.seal(id, ["message", route.machine, route.route]));

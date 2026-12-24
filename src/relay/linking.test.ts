@@ -2,31 +2,12 @@
 // confirmed by the person's own machine before any chat reaches it; then one
 // topic for each assistant.
 
-import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import pino from "pino";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type RelayApp, startRelay } from "./app.js";
-import { RelayClient } from "./client.js";
-import { makeMachineKey } from "./handshake.js";
-import { Inbox } from "./inbox.js";
-import { RouteStore } from "./store.js";
 import { startPostgres, type TestPostgres } from "./testing/postgres.js";
-import { Vault } from "./vault.js";
+import { buttonsShown, codeOf, linked, telegramWorld } from "./testing/telegram-world.js";
 
-const TOKEN = `${123456789}:${"A".repeat(35)}`;
 const ADA = 918273645501;
 const EVE = 918273645777;
-const silentLog = pino({ level: "silent" }, { write() {} });
-
-interface Call {
-  method: string;
-  body: Record<string, unknown>;
-}
 
 let pg: TestPostgres;
 const cleanups: Array<() => unknown> = [];
@@ -44,164 +25,7 @@ afterEach(async () => {
   await pg.query("TRUNCATE TABLE machines, channels RESTART IDENTITY CASCADE");
 }, 30000);
 
-async function fakeTelegram() {
-  const calls: Call[] = [];
-  const fails = new Map<string, { status: number; description: string }>();
-  let thread = 100;
-  const server = createServer(async (request, response) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const method = (request.url ?? "").split("/").at(-1)!;
-    calls.push({ method, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> });
-    const failure = fails.get(method);
-    if (failure) {
-      fails.delete(method);
-      response.writeHead(failure.status, { "content-type": "application/json" });
-      response.end(JSON.stringify({ ok: false, error_code: failure.status, description: failure.description }));
-      return;
-    }
-    let result: unknown = true;
-    if (method === "getMe") result = { username: "ada_prova_bot", has_topics_enabled: true };
-    if (method === "sendMessage") result = { message_id: 4242 };
-    if (method === "createForumTopic") {
-      thread += 1;
-      result = { message_thread_id: thread, name: "x", icon_color: 1 };
-    }
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ok: true, result }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => {
-    server.closeAllConnections();
-    return new Promise((resolve) => server.close(resolve));
-  });
-  return {
-    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    calls,
-    fails,
-    of: (method: string) => calls.filter((call) => call.method === method).map((call) => call.body),
-  };
-}
-
-async function setUp(machines: Array<{ machine: string; company: string }>) {
-  const telegram = await fakeTelegram();
-  const keys = { lookupKey: randomBytes(32), sealKey: randomBytes(32) };
-  const store = await RouteStore.open({ databaseUrl: pg.url, vault: new Vault(keys), log: silentLog });
-  const boxKeys = new Map<string, ReturnType<typeof makeMachineKey>>();
-  for (const entry of machines) {
-    await store.addMachine(entry);
-    const key = makeMachineKey();
-    boxKeys.set(entry.machine, key);
-    await store.addKey({ machine: entry.machine, keyId: `${entry.machine}-k`, publicKey: key.publicKey });
-  }
-  await store.close();
-
-  const adminToken = randomBytes(24).toString("base64url");
-  const app: RelayApp = await startRelay({
-    settings: {
-      copy: "a",
-      port: 0,
-      adminPort: 0,
-      adminToken,
-      databaseUrl: pg.url,
-      publicUrl: "https://relay.example.org",
-      ...keys,
-    },
-    reloadMs: 100,
-    log: silentLog,
-    telegramBaseUrl: telegram.baseUrl,
-  });
-  cleanups.push(() => app.stop());
-  const configured = await fetch(`http://127.0.0.1:${app.adminPort}/channels/telegram`, {
-    method: "PUT",
-    headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ token: TOKEN }),
-  });
-  expect(configured.status).toBe(200);
-  const secret = String(telegram.of("setWebhook")[0]!.secret_token);
-
-  const boxes = new Map<string, { client: RelayClient; inbox: Inbox }>();
-  for (const { machine } of machines) {
-    const dir = mkdtempSync(join(tmpdir(), "relay-linking-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const inbox = await Inbox.open(dir);
-    const client = new RelayClient({
-      copies: [{ name: "a", url: `ws://127.0.0.1:${app.port}/box` }],
-      keyId: `${machine}-k`,
-      privateKey: boxKeys.get(machine)!.privateKey,
-      inbox,
-      onMessage: () => {},
-    });
-    cleanups.push(() => client.stop());
-    boxes.set(machine, { client, inbox });
-    for (let i = 0; i < 400 && !client.copyConnected().includes("a"); i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  }
-
-  let updateId = 7000;
-  const update = async (body: Record<string, unknown>): Promise<number> => {
-    updateId += 1;
-    const response = await fetch(`http://127.0.0.1:${app.port}/hooks/telegram`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-telegram-bot-api-secret-token": secret },
-      body: JSON.stringify({ update_id: updateId, ...body }),
-    });
-    return response.status;
-  };
-  const from = (id: number) => ({
-    id,
-    first_name: "Ada",
-    last_name: "Prova",
-    username: "ada_prova",
-    language_code: "en",
-  });
-  return {
-    telegram,
-    call: (machine: string, kind: string, args: Record<string, unknown>, route = "") =>
-      boxes.get(machine)!.client.op(route, kind, args) as Promise<Record<string, unknown>>,
-    inbox: (machine: string) => boxes.get(machine)!.inbox,
-    says: (chat: number, text: string, thread?: number) =>
-      update({
-        message: {
-          message_id: 9001,
-          date: Math.floor(Date.now() / 1000),
-          chat: { id: chat, type: "private" },
-          from: from(chat),
-          text,
-          ...(thread === undefined ? {} : { is_topic_message: true, message_thread_id: thread }),
-        },
-      }),
-    presses: (chat: number, data: string, presser = chat) =>
-      update({
-        callback_query: {
-          id: "cb-1",
-          from: from(presser),
-          data,
-          message: { message_id: 4242, date: 1, chat: { id: chat, type: "private" } },
-        },
-      }),
-  };
-}
-
-type World = Awaited<ReturnType<typeof setUp>>;
-
-const codeOf = (started: Record<string, unknown>) => new URL(String(started.url)).searchParams.get("start")!;
-
-async function buttonsShown(world: World): Promise<{ yes: string; no: string }> {
-  const markup = world.telegram.of("sendMessage").at(-1)!.reply_markup as {
-    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
-  };
-  const [yes, no] = markup.inline_keyboard.flat();
-  return { yes: yes!.callback_data, no: no!.callback_data };
-}
-
-async function linked(world: World, machine: string, person: string, chat: number): Promise<string> {
-  const started = await world.call(machine, "link.start", { channel: "telegram", person, language: "it" });
-  await world.says(chat, `/start ${codeOf(started)}`);
-  await world.presses(chat, (await buttonsShown(world)).yes);
-  return String((await world.call(machine, "link.finish", { link: started.link })).route);
-}
+const setUp = (machines: Array<{ machine: string; company: string }>) => telegramWorld(pg, cleanups, machines);
 
 describe("linking a Telegram chat to a person", () => {
   it("names the company in the chat, shows the account to the machine, and opens the chat only once both said yes", async () => {

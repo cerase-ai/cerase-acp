@@ -8,6 +8,13 @@
 import type { ChatAdapter, DeliveryResult, OutgoingFile, StatusLine } from "./chat-adapter.js";
 import type { AgentConfig } from "./config.js";
 import type { Dispatcher } from "./dispatcher.js";
+import {
+  buildOversizeNotice,
+  effectiveMaxMb,
+  InboundTooLarge,
+  ingestInboundAttachments,
+  prependUploadMarker,
+} from "./inbound-attachments.js";
 import { makeLogger } from "./logger.js";
 import { KEPT_MESSAGE_MAX_AGE_MS } from "./pending-messages.js";
 import {
@@ -20,12 +27,15 @@ import {
 import type { ChatMessage, RelayChats } from "./relay/chats.js";
 import { RelayOpError } from "./relay/client.js";
 import { messageStatusLine } from "./status-line.js";
+import { detectLanguage } from "./turn-meta.js";
 import { startTypingKeepalive } from "./typing-keepalive.js";
 
 const logger = makeLogger("cerase-acp.telegram-relay");
 
 const SEND_ATTEMPTS = 3;
 const LONGEST_WAIT_MS = 60_000;
+const CAPTION_LIMIT = 1024;
+const MB = 1024 * 1024;
 
 const failed = (err: unknown): { ok: false; error: Error } => ({
   ok: false,
@@ -34,6 +44,7 @@ const failed = (err: unknown): { ok: false; error: Error } => ({
 
 export function createTelegramRelayAdapter(agent: AgentConfig, dispatcher: Dispatcher, chats: RelayChats): ChatAdapter {
   let detach: (() => void) | undefined;
+  const preparing = new Map<string, Promise<void>>();
 
   /** Send, waiting out the vendor's own limit, and answer the message's reference. */
   async function send(route: string, args: Record<string, unknown>): Promise<string | undefined> {
@@ -50,16 +61,35 @@ export function createTelegramRelayAdapter(agent: AgentConfig, dispatcher: Dispa
     }
   }
 
-  async function receive(message: ChatMessage): Promise<void> {
-    const { route, text } = message;
-    if (message.files.length > 0) {
-      logger.warn({ agentId: agent.id, files: message.files.length }, "files on the Cerase app do not travel yet");
+  async function fetchFile(route: string, ref: string, maxBytes = effectiveMaxMb("telegram") * MB): Promise<Buffer> {
+    try {
+      return await chats.download(route, ref, maxBytes);
+    } catch (err) {
+      if (err instanceof RelayOpError && err.code === "too_large") throw new InboundTooLarge(undefined);
+      throw err;
     }
-    if (!text) return;
+  }
+
+  /** The text for the assistant, with the person's files in its workspace; empty when there is none. */
+  async function prepare(message: ChatMessage): Promise<string> {
+    const { route } = message;
     if (Date.now() - message.sentAt > KEPT_MESSAGE_MAX_AGE_MS) {
-      await dispatcher.tellKeptMessagesExpired(agent.id, route, [text]);
-      return;
+      const said = message.text || message.files.map((file) => file.name).join(", ");
+      if (said) await dispatcher.tellKeptMessagesExpired(agent.id, route, [said]);
+      return "";
     }
+    const { stored, rejected } = await ingestInboundAttachments(
+      `cerase-${agent.id}`,
+      message.files.map((file) => ({ name: file.name, url: file.ref, sizeBytes: file.sizeBytes })),
+      "telegram",
+      { fetcher: (ref, _headers, maxBytes) => fetchFile(message.files[0]!.route, ref, maxBytes) },
+    );
+    const notice = buildOversizeNotice(rejected, "telegram", detectLanguage(message.text));
+    if (notice) await dispatcher.sendSystemMessage(agent.id, route, notice);
+    return prependUploadMarker(message.text, stored);
+  }
+
+  async function answer(route: string, text: string): Promise<void> {
     // Telegram shows a chat action for about 5 seconds.
     const stopTyping = startTypingKeepalive(
       { sendTyping: () => chats.op(route, "typing", {}) },
@@ -77,8 +107,19 @@ export function createTelegramRelayAdapter(agent: AgentConfig, dispatcher: Dispa
     async start() {
       detach?.();
       detach = chats.attach(agent.id, (message) => {
-        receive(message).catch((err: unknown) => {
-          logger.error({ err, agentId: agent.id }, "telegram message handler threw");
+        const threw = (err: unknown) => logger.error({ err, agentId: agent.id }, "telegram message handler threw");
+        // One after the other, so a text does not overtake the file it is about.
+        const { route } = message;
+        const turn = (preparing.get(route) ?? Promise.resolve())
+          .then(() => prepare(message))
+          .then((text) => {
+            // Not waited for: the next message may stop this turn.
+            if (text) answer(route, text).catch(threw);
+          })
+          .catch(threw);
+        preparing.set(route, turn);
+        void turn.then(() => {
+          if (preparing.get(route) === turn) preparing.delete(route);
         });
       });
     },
@@ -154,8 +195,21 @@ export function createTelegramRelayAdapter(agent: AgentConfig, dispatcher: Dispa
         return failed(err);
       }
     },
-    async sendFile(_route: string, _file: OutgoingFile): Promise<DeliveryResult> {
-      return { ok: false, linkInstead: true, error: new Error("files on the Cerase app go as a link") };
+    async sendFile(route: string, file: OutgoingFile): Promise<DeliveryResult> {
+      try {
+        const caption = file.caption;
+        // A sentence longer than a caption holds goes ahead of the file.
+        if (caption !== undefined && caption.length > CAPTION_LIMIT) await send(route, { text: caption });
+        await chats.upload(route, {
+          name: file.name,
+          bytes: file.bytes,
+          ...(caption !== undefined && caption.length <= CAPTION_LIMIT ? { caption } : {}),
+        });
+        return { ok: true };
+      } catch (err) {
+        if (err instanceof RelayOpError && err.code === "too_large") return { ...failed(err), linkInstead: true };
+        return failed(err);
+      }
     },
   };
 }

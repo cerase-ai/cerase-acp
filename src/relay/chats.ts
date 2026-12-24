@@ -8,6 +8,7 @@
 
 import type { AgentConfig, CeraseAppPerson } from "../config.js";
 import { makeLogger } from "../logger.js";
+import { downloadFile, type FileLink, uploadFile } from "./box-files.js";
 import type { RelayClient } from "./client.js";
 import type { Inbox, InboxEvent } from "./inbox.js";
 
@@ -19,8 +20,7 @@ const CHOOSE_TOPIC = {
 } as const;
 
 /** What the chats need of the relay link. */
-export interface ChatLink {
-  op(route: string, kind: string, args: Record<string, unknown>): Promise<unknown>;
+export interface ChatLink extends FileLink {
   connected(): boolean;
   inbox(): Inbox | null;
 }
@@ -30,7 +30,16 @@ export interface ChatMessage {
   route: string;
   text: string;
   sentAt: number;
-  files: Array<Record<string, unknown>>;
+  files: ChatFile[];
+}
+
+/** A file the person sent, which stays with the vendor until it is asked for. */
+export interface ChatFile {
+  /** The route it arrived on, the only one its reference opens on. */
+  route: string;
+  ref: string;
+  name: string;
+  sizeBytes?: number;
 }
 
 type Listener = (message: ChatMessage) => void;
@@ -49,6 +58,14 @@ export class RelayChats {
 
   connected(): boolean {
     return this.link.connected();
+  }
+
+  download(route: string, ref: string, maxBytes: number): Promise<Buffer> {
+    return downloadFile(this.link, route, ref, maxBytes);
+  }
+
+  upload(route: string, file: { name: string; bytes: Buffer; caption?: string }): Promise<string | undefined> {
+    return uploadFile(this.link, route, file);
   }
 
   /** Take the routes of a configuration, and hand over what was waiting for them. */
@@ -120,8 +137,31 @@ function messageOf(route: string, event: InboxEvent): ChatMessage {
     route,
     text: typeof payload.text === "string" ? payload.text : "",
     sentAt: typeof event.sent_at === "number" ? event.sent_at : Date.now(),
-    files: Array.isArray(payload.files) ? (payload.files as Array<Record<string, unknown>>) : [],
+    files: Array.isArray(payload.files) ? payload.files.flatMap((file) => fileOf(String(event.route), file)) : [],
   };
+}
+
+/** The names Telegram leaves out, by the kind of file. */
+const UNNAMED: Record<string, string> = {
+  photo: "photo.jpg",
+  voice: "voice.ogg",
+  video: "video.mp4",
+  video_note: "video.mp4",
+  animation: "animation.mp4",
+};
+
+function fileOf(route: string, value: unknown): ChatFile[] {
+  const file = (value ?? {}) as { file_ref?: unknown; kind?: unknown; name?: unknown; size?: unknown };
+  if (typeof file.file_ref !== "string") return [];
+  const kind = String(file.kind ?? "file");
+  return [
+    {
+      route,
+      ref: file.file_ref,
+      name: typeof file.name === "string" ? file.name : (UNNAMED[kind] ?? kind),
+      ...(typeof file.size === "number" ? { sizeBytes: file.size } : {}),
+    },
+  ];
 }
 
 /** The chats of the bridge's relay link, whose client changes with its configuration. */
@@ -129,6 +169,7 @@ export function chatLink(link: { client(): RelayClient | null; inbox(): Inbox | 
   return {
     op: (route, kind, args) =>
       link.client()?.op(route, kind, args) ?? Promise.reject(new Error("this box is not connected to a relay")),
+    fileUrls: () => link.client()?.fileUrls() ?? [],
     connected: () => (link.client()?.copyConnected().length ?? 0) > 0,
     inbox: () => link.inbox(),
   };

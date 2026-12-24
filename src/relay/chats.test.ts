@@ -14,6 +14,8 @@ import { type ChatLink, RelayChats } from "./chats.js";
 import { RelayOpError } from "./client.js";
 import { Inbox } from "./inbox.js";
 
+vi.mock("../workspace-files.js", () => ({ writeAgentWorkspaceFile: vi.fn(async () => {}) }));
+
 const TOPIC = "route-topic";
 const BASE = "route-base";
 const NOTICE = {
@@ -39,6 +41,7 @@ beforeEach(async () => {
   link = {
     inbox: () => inbox,
     connected: () => up,
+    fileUrls: () => [],
     async op(route, kind, args) {
       ops.push({ route, kind, args });
       const answer = answers.shift();
@@ -60,6 +63,7 @@ function dispatcher() {
   return {
     handleMessage: vi.fn(async () => {}),
     tellKeptMessagesExpired: vi.fn(async () => ({ ok: true })),
+    sendSystemMessage: vi.fn(async () => ({ ok: true })),
   };
 }
 
@@ -68,7 +72,13 @@ function made(id: string, chats: RelayChats, d = dispatcher(), routes = [TOPIC])
   return { adapter, d };
 }
 
-async function arrives(chats: RelayChats, route: string, text: string, sentAt = Date.now()): Promise<void> {
+async function arrives(
+  chats: RelayChats,
+  route: string,
+  text: string,
+  sentAt = Date.now(),
+  files: unknown[] = [],
+): Promise<void> {
   const id = String(next++);
   await inbox.accept({
     t: "event",
@@ -78,7 +88,7 @@ async function arrives(chats: RelayChats, route: string, text: string, sentAt = 
     vendor_id: id,
     order: id,
     sent_at: sentAt,
-    payload: { type: "message", text, files: [], message_ref: `m-${id}` },
+    payload: { type: "message", text, files, message_ref: `m-${id}` },
   });
   await chats.arrived(route);
 }
@@ -146,6 +156,57 @@ describe("a message on the Cerase app", () => {
     await arrives(chats, BASE, "ciao");
     await vi.waitFor(() => expect(d.handleMessage).toHaveBeenCalledWith("a1", TOPIC, "ciao"));
     expect(ops.filter((op) => op.kind === "send")).toEqual([]);
+  });
+
+  it("brings its files into the workspace, read on the route they arrived on", async () => {
+    const chats = new RelayChats(link);
+    chats.configure([agent("a1", [TOPIC])], [{ route: BASE, assistant_route: TOPIC, language: "it" }]);
+    const { adapter, d } = made("a1", chats);
+    const download = vi.spyOn(chats, "download").mockResolvedValue(Buffer.from("bytes"));
+    await adapter.start();
+    await arrives(chats, BASE, "read this", Date.now(), [
+      { file_ref: "f1", kind: "document", name: "conti.pdf", size: 5 },
+      { file_ref: "f2", kind: "voice" },
+    ]);
+    await vi.waitFor(() => expect(d.handleMessage).toHaveBeenCalledTimes(1));
+    expect(download.mock.calls.map(([route, ref]) => [route, ref])).toEqual([
+      [BASE, "f1"],
+      [BASE, "f2"],
+    ]);
+    expect(d.handleMessage).toHaveBeenCalledWith(
+      "a1",
+      TOPIC,
+      expect.stringMatching(/^\[Uploaded files: .*conti\.pdf.*voice\.ogg.*read this$/s),
+    );
+  });
+
+  it("is not overtaken by the text written after its file", async () => {
+    const chats = new RelayChats(link);
+    chats.configure([agent("a1", [TOPIC])], []);
+    const { adapter, d } = made("a1", chats);
+    vi.spyOn(chats, "download").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return Buffer.from("bytes");
+    });
+    await adapter.start();
+    await arrives(chats, TOPIC, "the file", Date.now(), [{ file_ref: "f1", kind: "document", name: "a.txt" }]);
+    await arrives(chats, TOPIC, "the question");
+    await vi.waitFor(() => expect(d.handleMessage).toHaveBeenCalledTimes(2));
+    expect(d.handleMessage.mock.calls.map((call) => (call as unknown[])[2])).toEqual([
+      expect.stringContaining("the file"),
+      "the question",
+    ]);
+  });
+
+  it("tells the person when a file is too large, and passes on nothing else", async () => {
+    const chats = new RelayChats(link);
+    chats.configure([agent("a1", [TOPIC])], []);
+    const { adapter, d } = made("a1", chats);
+    vi.spyOn(chats, "download").mockRejectedValue(new RelayOpError("too_large"));
+    await adapter.start();
+    await arrives(chats, TOPIC, "", Date.now(), [{ file_ref: "f1", kind: "video" }]);
+    await vi.waitFor(() => expect(d.sendSystemMessage).toHaveBeenCalledTimes(1));
+    expect(d.handleMessage).not.toHaveBeenCalled();
   });
 
   it("written outside any topic by a person with two assistants is answered with how to choose", async () => {
@@ -233,9 +294,28 @@ describe("the Telegram adapter on the Cerase app", () => {
     ]);
   });
 
-  it("asks for a link instead of an upload while files do not travel", async () => {
-    const { adapter } = await started();
-    const file = { name: "a.pdf", bytes: Buffer.from("x") };
+  it("sends a file with its sentence, and asks for a link when the relay finds it too large", async () => {
+    const chats = new RelayChats(link);
+    const { adapter } = made("a1", chats);
+    const upload = vi.spyOn(chats, "upload").mockResolvedValue("ref");
+    const file = { name: "a.pdf", bytes: Buffer.from("x"), caption: "Here it is" };
+    expect(await adapter.sendFile!(TOPIC, file)).toEqual({ ok: true });
+    expect(upload).toHaveBeenCalledWith(TOPIC, file);
+    upload.mockRejectedValue(new RelayOpError("too_large"));
     expect(await adapter.sendFile!(TOPIC, file)).toMatchObject({ ok: false, linkInstead: true });
+    upload.mockRejectedValue(new RelayOpError("blocked"));
+    const refused = await adapter.sendFile!(TOPIC, file);
+    expect(refused).toMatchObject({ ok: false });
+    expect(refused).not.toHaveProperty("linkInstead");
+  });
+
+  it("sends a sentence too long for a caption ahead of its file", async () => {
+    const chats = new RelayChats(link);
+    const { adapter } = made("a1", chats);
+    const upload = vi.spyOn(chats, "upload").mockResolvedValue("ref");
+    const caption = "x".repeat(1025);
+    await adapter.sendFile!(TOPIC, { name: "a.pdf", bytes: Buffer.from("x"), caption });
+    expect(ops).toEqual([{ route: TOPIC, kind: "send", args: { text: caption } }]);
+    expect(upload.mock.calls[0]![1]).not.toHaveProperty("caption");
   });
 });

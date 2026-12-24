@@ -162,6 +162,14 @@ export class RelayClient {
       .map((copy) => copy.name);
   }
 
+  /** Where the connected copies take and give files, beside the address of the connection. */
+  fileUrls(): string[] {
+    const connected = this.copyConnected();
+    return this.copies
+      .filter((copy) => connected.includes(copy.name))
+      .map((copy) => new URL("files", copy.url.replace(/^ws/, "http")).toString());
+  }
+
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
