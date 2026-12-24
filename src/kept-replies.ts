@@ -1,5 +1,5 @@
-// The replies a channel could not carry when they were written, kept until it
-// can.
+// The replies and notices a channel could not carry when they were written,
+// kept until it can.
 //
 // A channel can be down while a turn runs with nobody having written into it:
 // a note from the platform starts the turn through the internal server, and the
@@ -17,6 +17,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DeliveryResult } from "./chat-adapter.js";
 import { makeLogger } from "./logger.js";
+import { type NoticeRef, type PlatformNotice, parseNoticeRef, parsePlatformNotice } from "./platform-notice.js";
 
 const logger = makeLogger("cerase-acp.kept-replies");
 
@@ -28,19 +29,33 @@ export interface KeptReply {
   agentId: string;
   userId: string;
   text: string;
+  /** The notice to draw instead of the text, when it is one. */
+  notice?: PlatformNotice;
   /** When it was kept, ISO 8601. */
   keptAt: string;
 }
+
+/** Where a notice that was kept went in the end, for the one who will close it. */
+interface SentNotice {
+  id: string;
+  ref: NoticeRef;
+}
+
+/** How many sent notices are remembered: an approval left open longer than this many others keeps its button. */
+const SENT_NOTICES = 500;
 
 const key = (agentId: string, userId: string) => `${agentId}:${userId}`;
 
 export class KeptReplies {
   private replies: KeptReply[];
+  private sentNotices: SentNotice[];
   /** The delivery running for each person, which the next one waits for. */
   private readonly running = new Map<string, Promise<number>>();
 
   constructor(private readonly dir: string | undefined) {
-    this.replies = this.read();
+    const file = this.read();
+    this.replies = file.replies;
+    this.sentNotices = file.sentNotices;
   }
 
   /** Keep a message for a person, after every message kept for them before. */
@@ -49,6 +64,29 @@ export class KeptReplies {
     this.replies.push(reply);
     this.write();
     return reply;
+  }
+
+  /** Keep a notice in the same line, and answer the reference that will close it. */
+  keepNotice(agentId: string, userId: string, notice: PlatformNotice): NoticeRef {
+    const id = randomUUID();
+    this.replies.push({ id, agentId, userId, text: notice.title, notice, keptAt: new Date().toISOString() });
+    this.write();
+    return { channel: "kept", id };
+  }
+
+  /**
+   * Where a kept notice is now: the reference its channel gave, `unsent` when
+   * it was still waiting, and is then dropped because its decision was taken,
+   * or undefined when nothing is known of it.
+   */
+  settleNotice(id: string): NoticeRef | "unsent" | undefined {
+    const at = this.replies.findIndex((r) => r.id === id);
+    if (at >= 0) {
+      this.replies.splice(at, 1);
+      this.write();
+      return "unsent";
+    }
+    return this.sentNotices.find((sent) => sent.id === id)?.ref;
   }
 
   /** Whether anything is kept for this person. */
@@ -104,7 +142,7 @@ export class KeptReplies {
   deliver(
     agentId: string,
     userId: string,
-    send: (text: string) => Promise<DeliveryResult>,
+    send: (text: string, notice?: PlatformNotice) => Promise<DeliveryResult>,
     canCarry: () => boolean,
     held?: () => boolean,
   ): Promise<number> {
@@ -122,7 +160,7 @@ export class KeptReplies {
   private async deliverNow(
     agentId: string,
     userId: string,
-    send: (text: string) => Promise<DeliveryResult>,
+    send: (text: string, notice?: PlatformNotice) => Promise<DeliveryResult>,
     canCarry: () => boolean,
     held?: () => boolean,
   ): Promise<number> {
@@ -135,12 +173,16 @@ export class KeptReplies {
       this.write();
       let result: DeliveryResult;
       try {
-        result = await send(reply.text);
+        result = await send(reply.text, reply.notice);
       } catch (err) {
         result = { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
       }
       if (result.ok) {
         sent += 1;
+        if (reply.notice && result.ref) {
+          this.sentNotices = [...this.sentNotices, { id: reply.id, ref: result.ref }].slice(-SENT_NOTICES);
+          this.write();
+        }
         logger.info(
           { agentId, userId, keptAt: reply.keptAt, chars: reply.text.length },
           "sent a reply kept while the channel could not carry it",
@@ -167,8 +209,8 @@ export class KeptReplies {
     }
   }
 
-  private read(): KeptReply[] {
-    if (!this.dir) return [];
+  private read(): { replies: KeptReply[]; sentNotices: SentNotice[] } {
+    if (!this.dir) return { replies: [], sentNotices: [] };
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(join(this.dir, KEPT_REPLIES_FILE), "utf8"));
@@ -179,10 +221,13 @@ export class KeptReplies {
           "the replies kept by the previous bridge could not be read; none is sent and the file is replaced on the next write",
         );
       }
-      return [];
+      return { replies: [], sentNotices: [] };
     }
-    const replies = (parsed as { replies?: unknown } | null)?.replies;
-    return Array.isArray(replies) ? replies.filter(isKeptReply) : [];
+    const { replies, sentNotices } = (parsed ?? {}) as { replies?: unknown; sentNotices?: unknown };
+    return {
+      replies: Array.isArray(replies) ? replies.filter(isKeptReply) : [],
+      sentNotices: Array.isArray(sentNotices) ? sentNotices.filter(isSentNotice) : [],
+    };
   }
 
   private write(): void {
@@ -190,7 +235,7 @@ export class KeptReplies {
     try {
       mkdirSync(this.dir, { recursive: true });
       const tmp = join(this.dir, `${KEPT_REPLIES_FILE}.tmp`);
-      writeFileSync(tmp, JSON.stringify({ replies: this.replies }), { mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify({ replies: this.replies, sentNotices: this.sentNotices }), { mode: 0o600 });
       renameSync(tmp, join(this.dir, KEPT_REPLIES_FILE));
     } catch (err) {
       logger.error(
@@ -203,12 +248,18 @@ export class KeptReplies {
 
 function isKeptReply(r: unknown): r is KeptReply {
   if (typeof r !== "object" || r === null) return false;
-  const { id, agentId, userId, text, keptAt } = r as Record<string, unknown>;
+  const { id, agentId, userId, text, keptAt, notice } = r as Record<string, unknown>;
   return (
     typeof id === "string" &&
     typeof agentId === "string" &&
     typeof userId === "string" &&
     typeof text === "string" &&
-    typeof keptAt === "string"
+    typeof keptAt === "string" &&
+    (notice === undefined || parsePlatformNotice(notice) !== undefined)
   );
+}
+
+function isSentNotice(value: unknown): value is SentNotice {
+  const sent = (value ?? {}) as { id?: unknown; ref?: unknown };
+  return typeof sent.id === "string" && parseNoticeRef(sent.ref) !== undefined;
 }

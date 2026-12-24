@@ -42,6 +42,7 @@ import { KeptReplies } from "./kept-replies.js";
 import { makeLogger } from "./logger.js";
 import { isNoSharedServer } from "./no-shared-server.js";
 import { PendingMessages, replayPending } from "./pending-messages.js";
+import { noticeText } from "./platform-notice.js";
 import {
   attachmentFailedNotice,
   attachmentUnreadableNotice,
@@ -709,9 +710,12 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
     return keptReplies.deliver(
       agentId,
       userId,
-      async (text) => {
+      async (text, notice) => {
         send ??= sendThrough(adapter, agentId, userId);
-        const result = await send(text);
+        const result =
+          notice && adapter.sendNotice
+            ? await adapter.sendNotice(userId, notice)
+            : await send(notice ? noticeText(notice) : text);
         if (result.ok) {
           clearNoSharedServer(agentId, userId);
         } else if (isNoSharedServer(result.error)) {
@@ -880,6 +884,13 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
       const send = adapter.sendNotice?.bind(adapter);
       if (!send) return undefined;
       return async (notice) => {
+        if (keptReplies.pending(agentId, userId)) await deliverKept(agentId, userId);
+        // A notice the channel cannot carry waits with the replies, and its
+        // caller gets the reference that closes it wherever it is by then.
+        if (keptReplies.has(agentId, userId) || !channelCanCarry(agentId, adapter)) {
+          logger.warn({ agentId, userId }, "the channel cannot carry this notice now — kept, and sent once it can");
+          return { ok: true, kept: true, ref: keptReplies.keepNotice(agentId, userId, notice) };
+        }
         const result = await send(userId, notice);
         // A notice also meets the 50278 refusal, and marking it here is what
         // keeps the status honest when the notice was the first send to that
@@ -895,7 +906,15 @@ export async function runBridge(opts: RunBridgeOptions): Promise<RunBridgeHandle
       if (!adapter) {
         throw new Error(`no chat adapter registered for agent "${agentId}"`);
       }
-      return adapter.closeNotice?.bind(adapter);
+      const close = adapter.closeNotice?.bind(adapter);
+      if (!close) return undefined;
+      return async (ref, notice, closed) => {
+        if (ref.channel !== "kept") return close(ref, notice, closed);
+        const posted = keptReplies.settleNotice(ref.id);
+        if (posted === "unsent") return { ok: true };
+        if (posted === undefined) return { ok: false, error: new Error("the bridge no longer knows this notice") };
+        return close(posted, notice, closed);
+      };
     },
     resolveSendTarget: (agentId, userId) => {
       const adapter = adapters.get(agentId);

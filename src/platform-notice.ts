@@ -52,6 +52,8 @@ export type NoticeRef =
   | { channel: "telegram"; chatId: string; messageId: number }
   /** A message of the Cerase bot, named by the relay (telegram-relay-adapter.ts). */
   | { channel: "telegram"; route: string; message: string }
+  /** A notice the bridge kept because its channel was down (kept-replies.ts). */
+  | { channel: "kept"; id: string }
   | { channel: "workspace_chat"; name: string }
   | { channel: "teams"; serviceUrl: string; conversationId: string; activityId: string };
 
@@ -62,6 +64,10 @@ export function parseNoticeRef(value: unknown): NoticeRef | undefined {
   const text = (key: string): string | undefined =>
     typeof rec[key] === "string" && (rec[key] as string) !== "" ? (rec[key] as string) : undefined;
   switch (rec.channel) {
+    case "kept": {
+      const id = text("id");
+      return id ? { channel: "kept", id } : undefined;
+    }
     case "discord": {
       const channelId = text("channelId");
       const messageId = text("messageId");

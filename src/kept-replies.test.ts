@@ -162,7 +162,7 @@ describe("KeptReplies", () => {
       () => true,
     );
     expect(sent).toEqual(["sopravvive al riavvio"]);
-    expect(JSON.parse(readFileSync(join(dir, KEPT_REPLIES_FILE), "utf8"))).toEqual({ replies: [] });
+    expect(JSON.parse(readFileSync(join(dir, KEPT_REPLIES_FILE), "utf8"))).toEqual({ replies: [], sentNotices: [] });
   });
 
   specTest("ACP-REPLY-014", "forgets an agent's replies when the agent is gone", (row) => {
