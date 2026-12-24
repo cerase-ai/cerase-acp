@@ -113,7 +113,7 @@ function startContainer(): { adminUrl: string; containerName: string } {
 
 function removeContainer(containerName: string): void {
   try {
-    execFileSync("docker", ["rm", "-f", containerName], {
+    execFileSync("docker", ["rm", "-f", "-v", containerName], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
