@@ -98,7 +98,8 @@ function classifyMutation(prev: AgentConfig, next: AgentConfig): ModifiedClassif
     // restarting it.
     !sameWorkspaceChatApp(prev.workspace_chat, next.workspace_chat) ||
     // The assistant's Teams app: the adapter holds its credentials and token from start().
-    !sameTeamsApp(prev.teams, next.teams);
+    !sameTeamsApp(prev.teams, next.teams) ||
+    !sameSlackChannel(prev.slack, next.slack);
 
   if (allowedUsersChanged && respawnFieldsChanged) return "mixed";
   if (respawnFieldsChanged) return "bot_token_or_spawn";
@@ -119,6 +120,11 @@ function sameWorkspaceChatApp(a: AgentConfig["workspace_chat"], b: AgentConfig["
 function sameTeamsApp(a: AgentConfig["teams"], b: AgentConfig["teams"]): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.app_id === b.app_id && a.app_password === b.app_password && a.tenant_id === b.tenant_id;
+}
+
+function sameSlackChannel(a: AgentConfig["slack"], b: AgentConfig["slack"]): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.channel === b.channel && a.name === b.name && a.icon_url === b.icon_url && setsEqual(a.people, b.people);
 }
 
 function setsEqual(a: string[], b: string[]): boolean {

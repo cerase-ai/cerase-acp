@@ -203,6 +203,7 @@ describe("diffConfigs", () => {
         app_password: "not-a-real-password",
         tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
       },
+      slack: { channel: "G1", people: ["U1"], name: "Ada" },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-a", "opencode", "acp"] },
     };
     const after: Omit<Required<AgentConfig>, "id"> = {
@@ -220,6 +221,7 @@ describe("diffConfigs", () => {
         app_password: "rotated-password",
         tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
       },
+      slack: { channel: "G1", people: ["U1"], name: "Ada", icon_url: "https://box.example.org/a.png" },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-b", "opencode", "acp"] },
     };
     for (const field of Object.keys(after) as Array<keyof typeof after>) {

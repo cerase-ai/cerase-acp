@@ -404,3 +404,54 @@ describe("the Slack app on the administration port", () => {
     expect(await (await w.admin("GET", "/channels")).json()).toEqual([]);
   });
 });
+
+const ROUTE = {
+  channel: "slack",
+  workspace: "T1",
+  chat: "G1",
+  person: "p1",
+  assistant: "a1",
+  language: "it",
+};
+
+async function bound(): Promise<World> {
+  const w = await world([
+    { machine: "m1", company: "Example Org" },
+    { machine: "m2", company: "Other Example" },
+  ]);
+  await w.store.bindWorkspace({ channel: "slack", workspace: "T1", machine: "m1" });
+  return w;
+}
+
+describe("a channel registered by the box that made it", () => {
+  it("gets one route, the same when it is asked for again, and loses it when it is dropped", async () => {
+    const w = await bound();
+    const { route } = (await w.call("m1", "route.add", ROUTE)) as { route: string };
+    expect(await w.call("m1", "route.add", ROUTE)).toEqual({ route });
+    expect(await pg.query("SELECT machine, person, assistant FROM routes")).toEqual([
+      { machine: "m1", person: "p1", assistant: "a1" },
+    ]);
+    await expect(w.call("m2", "route.drop", { route })).rejects.toMatchObject({ code: "route_refused" });
+    expect(await w.call("m1", "route.drop", { route })).toEqual({});
+    expect(await pg.query("SELECT 1 FROM routes")).toEqual([]);
+  });
+
+  it("is refused in a workspace of another machine, or in one nobody linked", async () => {
+    const w = await bound();
+    await expect(w.call("m2", "route.add", ROUTE)).rejects.toMatchObject({ code: "route_refused" });
+    await expect(w.call("m1", "route.add", { ...ROUTE, workspace: "T9" })).rejects.toMatchObject({
+      code: "route_refused",
+    });
+    expect(await pg.query("SELECT 1 FROM routes")).toEqual([]);
+  });
+
+  it.each([
+    [{ ...ROUTE, channel: "telegram" }],
+    [{ ...ROUTE, chat: "" }],
+    [{ ...ROUTE, assistant: undefined }],
+    [{ ...ROUTE, person: "x".repeat(200) }],
+  ])("is refused when it is %j", async (args) => {
+    const w = await bound();
+    await expect(w.call("m1", "route.add", args)).rejects.toMatchObject({ code: "invalid" });
+  });
+});

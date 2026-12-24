@@ -45,17 +45,24 @@ describe("extractSlackFiles", () => {
   it("prefers url_private_download and keeps the name", () => {
     expect(
       extractSlackFiles({
-        files: [{ name: "a.pdf", url_private_download: "https://x/dl", url_private: "https://x/p" }],
+        files: [
+          {
+            name: "a.pdf",
+            url_private_download: "https://files.slack.com/dl",
+            url_private: "https://files.slack.com/p",
+          },
+        ],
       }),
-    ).toEqual([{ name: "a.pdf", url: "https://x/dl" }]);
+    ).toEqual([{ name: "a.pdf", url: "https://files.slack.com/dl" }]);
   });
   it("falls back to url_private and a default name", () => {
-    expect(extractSlackFiles({ files: [{ url_private: "https://x/p" }] })).toEqual([
-      { name: "file", url: "https://x/p" },
+    expect(extractSlackFiles({ files: [{ url_private: "https://files.slack.com/p" }] })).toEqual([
+      { name: "file", url: "https://files.slack.com/p" },
     ]);
   });
   it("skips files without a private URL; [] when no files", () => {
     expect(extractSlackFiles({ files: [{ name: "x" }] })).toEqual([]);
+    expect(extractSlackFiles({ files: [{ name: "x", url_private: "https://files.example.org/x" }] })).toEqual([]);
     const textOnly: SlackMessageLike & { text: string } = { text: "hi" };
     expect(extractSlackFiles(textOnly)).toEqual([]);
   });

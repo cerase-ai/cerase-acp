@@ -20,6 +20,8 @@ const KINDS = new Set([
   "topic.rename",
   "topic.close",
   "unlink",
+  "route.add",
+  "route.drop",
   "workspace.leave",
 ]);
 

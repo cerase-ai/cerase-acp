@@ -2,6 +2,7 @@
 // its own routes, only with refs sealed for that machine and route, and the
 // answer carries refs instead of the vendor's ids.
 
+import { actsForTheMachine } from "./protocol.js";
 import { type RelayVendor, VendorError } from "./server.js";
 import { type Address, type Route, type RouteStore, StoreError } from "./store.js";
 import { downloadTicket, uploadTicket } from "./tickets.js";
@@ -150,7 +151,7 @@ export function guardedVendor(o: {
 }): RelayVendor {
   return {
     async perform(request, signal): Promise<unknown> {
-      if (request.kind.startsWith("link.") || request.kind.startsWith("workspace.")) {
+      if (actsForTheMachine(request.kind)) {
         if (!o.link) throw new VendorError("unknown_kind");
         return o.link(request);
       }

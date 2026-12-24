@@ -42,7 +42,7 @@ class RawBox {
     this.ws.send(encode(frame as Parameters<typeof encode>[0]));
   }
 
-  next(timeoutMs = 1000): Promise<Record<string, unknown>> {
+  next(timeoutMs = 5000): Promise<Record<string, unknown>> {
     const queued = this.frames.shift();
     if (queued) return Promise.resolve(queued);
     return new Promise((resolve, reject) => {

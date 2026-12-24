@@ -26,7 +26,9 @@ const AgentIdSchema = z
 //   channel='telegram'       → bot_token required (BotFather token)
 //   channel='slack'          → bot_token + slack_app_token required
 //                              (bot token = xoxb-…, app token = xapp-…
-//                              for Socket Mode)
+//                              for Socket Mode); with
+//                              transport='cerase_app' bot_token and the
+//                              `slack` block
 //   channel='workspace_chat' → the assistant's own Chat app, in its
 //                              `workspace_chat` block: project number and
 //                              key path. Checked when the adapter starts,
@@ -86,6 +88,16 @@ const TeamsAppSchema = z.object({
 });
 export type TeamsAppConfig = z.infer<typeof TeamsAppSchema>;
 
+// Where an assistant on the Cerase app of Slack answers: its own private
+// channel, the people it takes orders from there, and the name and portrait its
+// messages carry. The workspace's token is in `bot_token`.
+const SlackChannelSchema = z.object({
+  channel: z.string().min(1),
+  people: z.array(z.string().min(1)),
+  name: z.string().min(1),
+  icon_url: z.string().optional(),
+});
+
 const AgentSchema = z
   .object({
     id: AgentIdSchema,
@@ -93,8 +105,9 @@ const AgentSchema = z
     bot_token: z.string().optional(),
     slack_app_token: z.string().optional(),
     // Whose app carries the assistant's chat: its own bot, or the one app
-    // Cerase keeps on the relay. With `cerase_app` there is no token, and
-    // `allowed_users` holds the relay's routes, one for each person.
+    // Cerase keeps on the relay. With `cerase_app`, `allowed_users` holds the
+    // relay's routes; Telegram then has no token here, and Slack has the
+    // workspace's, the same for every assistant.
     transport: z.enum(["own_app", "cerase_app"]).optional(),
     allowed_users: z.array(z.string().min(1)),
     // Working directory advertised to the ACP child via `session/new`.
@@ -134,6 +147,7 @@ const AgentSchema = z
     model: z.string().min(1).optional(),
     workspace_chat: WorkspaceChatAppSchema.optional(),
     teams: TeamsAppSchema.optional(),
+    slack: SlackChannelSchema.optional(),
     spawn: z.object({
       command: z.string().min(1),
       args: z.array(z.string()),
@@ -150,7 +164,7 @@ const AgentSchema = z
         });
       }
     };
-    if (agent.transport === "cerase_app" && agent.channel !== "telegram") {
+    if (agent.transport === "cerase_app" && agent.channel !== "telegram" && agent.channel !== "slack") {
       ctx.addIssue({
         code: "custom",
         path: ["transport"],
@@ -168,7 +182,15 @@ const AgentSchema = z
         break;
       case "slack":
         need("bot_token", "channel='slack' requires bot_token (xoxb-… bot token)");
-        need("slack_app_token", "channel='slack' requires slack_app_token (xapp-… app-level token for Socket Mode)");
+        if (agent.transport !== "cerase_app") {
+          need("slack_app_token", "channel='slack' requires slack_app_token (xapp-… app-level token for Socket Mode)");
+        } else if (agent.slack === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["slack"],
+            message: "transport='cerase_app' on channel='slack' requires the slack block",
+          });
+        }
         break;
     }
   });

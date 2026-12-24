@@ -5,7 +5,7 @@
 
 import type { Logger } from "pino";
 import { VendorError } from "./server.js";
-import { StoreError } from "./store.js";
+import { type Address, StoreError } from "./store.js";
 
 const ANSWER_PATTERN = /^link:([A-Za-z0-9_-]{24}):(yes|no)$/;
 const START_PATTERN = /^\/start(?:@\w+)?(?:\s+(\S+))?\s*$/;
@@ -54,6 +54,15 @@ export interface LinkStore {
   linkState(machine: string, link: string): Promise<{ state: LinkState; name?: string }>;
   finishLink(machine: string, link: string): Promise<string>;
   finishWorkspace(machine: string, link: string): Promise<Record<string, string> | null>;
+  workspaceMachine(channel: string, workspace: string): Promise<string | null>;
+  addRoute(route: {
+    machine: string;
+    person: string;
+    assistant: string;
+    language: string;
+    address: Address;
+  }): Promise<{ route: string }>;
+  removeRoute(machine: string, route: string): Promise<void>;
   leaveWorkspace(machine: string, channel: string, workspace: string): Promise<void>;
   dropLink(machine: string, link: string): Promise<void>;
 }
@@ -73,7 +82,7 @@ function reference(value: unknown): string {
   return value;
 }
 
-/** The machine's side: every `link.*` and `workspace.*` operation, which acts on no route. */
+/** The machine's side: every `link.*`, `route.*` and `workspace.*` operation, which names no route to act on. */
 export function linkOperations(o: {
   store: LinkStore;
   bot: () => string | null;
@@ -110,6 +119,23 @@ export function linkOperations(o: {
         }
         case "link.drop":
           await o.store.dropLink(machine, reference(args.link));
+          return {};
+        case "route.add": {
+          // A channel the box made in its own workspace: on Slack the box holds the token that makes channels.
+          if (args.channel !== "slack") throw new VendorError("invalid");
+          const workspace = reference(args.workspace);
+          const asked = {
+            machine,
+            person: reference(args.person),
+            assistant: reference(args.assistant),
+            language: reference(args.language),
+            address: { channel: "slack", workspace, chat: reference(args.chat), topic: "" },
+          };
+          if ((await o.store.workspaceMachine("slack", workspace)) !== machine) throw new VendorError("route_refused");
+          return { route: (await o.store.addRoute(asked)).route };
+        }
+        case "route.drop":
+          await o.store.removeRoute(machine, reference(args.route));
           return {};
         case "workspace.leave":
           if (args.channel !== "slack") throw new VendorError("invalid");

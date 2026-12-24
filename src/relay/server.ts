@@ -11,6 +11,7 @@ import { makeMachineKey, verifyProof } from "./handshake.js";
 import { Pacer, PacerBusyError, PacerDroppedError, type PacerUsage, type Priority } from "./pacer.js";
 import {
   type AckFrame,
+  actsForTheMachine,
   type DoneError,
   type DoneFrame,
   decode,
@@ -511,8 +512,7 @@ export class RelayServer {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "closing" } });
       return;
     }
-    // These act for the machine itself: a person has no route yet, and a workspace is no chat.
-    const linking = frame.kind.startsWith("link.") || frame.kind.startsWith("workspace.");
+    const linking = actsForTheMachine(frame.kind);
     if (!linking && this.routes.machineOf(frame.route) !== machine) {
       this.send(conn, { t: "done", id: frame.id, ok: false, error: { code: "route_refused" } });
       return;

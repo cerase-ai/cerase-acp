@@ -95,6 +95,19 @@ export interface SlackFileRef {
   sizeBytes?: number;
 }
 
+/**
+ * Whether Slack hosts this file. The address of a remote file is chosen by
+ * whoever shared it, and the bot token must not be sent there.
+ */
+export function isSlackFile(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === "https:" && (hostname === "slack.com" || hostname.endsWith(".slack.com"));
+  } catch {
+    return false;
+  }
+}
+
 /** Structural view of a Slack message event for attachment extraction. */
 interface SlackMessageLike {
   files?: Array<{
@@ -108,14 +121,15 @@ interface SlackMessageLike {
 /**
  * Pull downloadable files out of a Slack message event. Slack attaches them as
  * `files[]` with `url_private_download` (preferred) / `url_private`, both of
- * which require `Authorization: Bearer <bot token>`.
+ * which require `Authorization: Bearer <bot token>`. A file Slack does not
+ * host is left out.
  */
 export function extractSlackFiles(message: SlackMessageLike | undefined): SlackFileRef[] {
   if (!message || !Array.isArray(message.files)) return [];
   const out: SlackFileRef[] = [];
   for (const f of message.files) {
     const url = f?.url_private_download ?? f?.url_private;
-    if (typeof url === "string" && url !== "") {
+    if (typeof url === "string" && isSlackFile(url)) {
       out.push({ name: typeof f.name === "string" && f.name !== "" ? f.name : "file", url, ...reportedSize(f.size) });
     }
   }

@@ -31,12 +31,15 @@ export interface ChatMessage {
   text: string;
   sentAt: number;
   files: ChatFile[];
+  /** Who wrote it, on a channel where other people can write too. */
+  sender?: string;
 }
 
 /** A file the person sent, which stays with the vendor until it is asked for. */
 export interface ChatFile {
   /** The route it arrived on, the only one its reference opens on. */
   route: string;
+  /** The relay's reference, or on Slack the file's own address. */
   ref: string;
   name: string;
   sizeBytes?: number;
@@ -132,11 +135,12 @@ export class RelayChats {
 }
 
 function messageOf(route: string, event: InboxEvent): ChatMessage {
-  const payload = (event.payload ?? {}) as { text?: unknown; files?: unknown };
+  const payload = (event.payload ?? {}) as { text?: unknown; files?: unknown; sender?: unknown };
   return {
     route,
     text: typeof payload.text === "string" ? payload.text : "",
     sentAt: typeof event.sent_at === "number" ? event.sent_at : Date.now(),
+    ...(typeof payload.sender === "string" ? { sender: payload.sender } : {}),
     files: Array.isArray(payload.files) ? payload.files.flatMap((file) => fileOf(String(event.route), file)) : [],
   };
 }
@@ -151,13 +155,14 @@ const UNNAMED: Record<string, string> = {
 };
 
 function fileOf(route: string, value: unknown): ChatFile[] {
-  const file = (value ?? {}) as { file_ref?: unknown; kind?: unknown; name?: unknown; size?: unknown };
-  if (typeof file.file_ref !== "string") return [];
+  const file = (value ?? {}) as { file_ref?: unknown; url?: unknown; kind?: unknown; name?: unknown; size?: unknown };
+  const ref = file.file_ref ?? file.url;
+  if (typeof ref !== "string") return [];
   const kind = String(file.kind ?? "file");
   return [
     {
       route,
-      ref: file.file_ref,
+      ref,
       name: typeof file.name === "string" ? file.name : (UNNAMED[kind] ?? kind),
       ...(typeof file.size === "number" ? { sizeBytes: file.size } : {}),
     },

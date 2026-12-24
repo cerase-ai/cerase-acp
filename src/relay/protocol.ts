@@ -3,6 +3,11 @@
 
 import { z } from "zod";
 
+/** Whether an operation acts for the machine itself: a person has no route yet, and a workspace is no chat. */
+export function actsForTheMachine(kind: string): boolean {
+  return /^(link|route|workspace)\./.test(kind);
+}
+
 export const MAX_FRAME_BYTES = 256 * 1024;
 export const SUPPORTED_VERSIONS = [1] as const;
 

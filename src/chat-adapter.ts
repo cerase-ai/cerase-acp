@@ -289,6 +289,11 @@ export async function createChatAdapter(
       return createTelegramAdapter(agent, dispatcher);
     }
     case "slack": {
+      if (agent.transport === "cerase_app") {
+        if (!relayChats) throw new Error(`agent "${agent.id}" is on the Cerase app and this bridge has no relay link`);
+        const { createSlackRelayAdapter } = await import("./slack-relay-adapter.js");
+        return createSlackRelayAdapter(agent, dispatcher, relayChats);
+      }
       const { createSlackAdapter } = await import("./slack-adapter.js");
       return createSlackAdapter(agent, dispatcher);
     }
