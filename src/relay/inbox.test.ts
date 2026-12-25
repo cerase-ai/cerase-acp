@@ -189,6 +189,23 @@ describe("Inbox", () => {
     expect(await reopened.accept(event({ id: "dup-1", vendor_id: "vendor-1", order: "2" }))).toBe("duplicate");
   }, 20000);
 
+  it("gives the highest vendor id remembered for a route, comparing as numbers", async () => {
+    const inbox = await Inbox.open(dir);
+    await inbox.accept(event({ id: "a", vendor_id: "9", order: "9" }));
+    await inbox.accept(event({ id: "b", vendor_id: "100000000000000000000", order: "100000000000000000000" }));
+    await inbox.accept(event({ id: "c", vendor_id: "99999999999999999999", order: "99999999999999999999" }));
+    await inbox.accept(event({ id: "d", route: "route-2", vendor_id: "999999999999999999999" }));
+    expect(inbox.lastVendorId("route-1")).toBe("100000000000000000000");
+    expect(inbox.lastVendorId("route-2")).toBe("999999999999999999999");
+    expect(inbox.lastVendorId("missing-route")).toBeNull();
+    const first = inbox.next("route-1")!;
+    await inbox.started(first);
+    expect(inbox.lastVendorId("route-1")).toBe("100000000000000000000");
+
+    const reopened = await Inbox.open(dir);
+    expect(reopened.lastVendorId("route-1")).toBe("100000000000000000000");
+  });
+
   it("lists the routes that have waiting events", async () => {
     const inbox = await Inbox.open(dir);
     await inbox.accept(event({ id: "a", route: "route-b", vendor_id: "vb" }));

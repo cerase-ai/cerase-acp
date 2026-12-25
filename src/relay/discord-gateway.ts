@@ -13,6 +13,7 @@ const DEFAULT_BACKOFF_MAX_MS = 60_000;
 const BOT_TIMEOUT_MS = 10_000;
 const HELLO_TIMEOUT_MS = 15_000;
 const CAP_LOOK_AGAIN_MS = 15 * 60 * 1000;
+const MISSED_CLOCK_SLACK_MS = 60_000;
 
 const REFUSED_CLOSE_CODES: Record<number, string> = {
   4004: "Discord closed the connection with code 4004: the bot token was refused.",
@@ -103,6 +104,10 @@ class DiscordGateway {
   private awaitingAck = false;
   private heartbeatInterval = 0;
   private pendingAction?: "resume-now" | "invalid-new";
+  private readonly createdAt: number;
+  private lastReceivedAt: number | null = null;
+  private readyOnce = false;
+  private missedBase: number | null;
 
   private helloTimer?: NodeJS.Timeout;
   private heartbeatTimer?: NodeJS.Timeout;
@@ -125,6 +130,8 @@ class DiscordGateway {
     this.backoff = { first, max: Math.max(first, max) };
     this.random = o.random ?? Math.random;
     this.log = o.log ?? makeLogger("cerase-acp.relay.discord-gateway");
+    this.createdAt = Date.now();
+    this.missedBase = this.createdAt;
   }
 
   private inactive(): boolean {
@@ -141,6 +148,11 @@ class DiscordGateway {
 
   state(): DiscordGatewayState {
     return { status: this.status, reason: this.reason, identifiesToday: this.identifiesToday };
+  }
+
+  /** The previous session's last received time after a new identify, or null when nothing was missed. */
+  missedSince(): number | null {
+    return this.missedBase === null ? null : this.missedBase - MISSED_CLOCK_SLACK_MS;
   }
 
   stop(): Promise<void> {
@@ -357,6 +369,7 @@ class DiscordGateway {
   }
 
   private handleMessage(ws: WebSocket, data: WebSocket.RawData): void {
+    if (this.status === "ready") this.lastReceivedAt = Date.now();
     let text: string;
     if (Buffer.isBuffer(data)) text = data.toString("utf8");
     else if (Array.isArray(data)) text = Buffer.concat(data).toString("utf8");
@@ -431,6 +444,7 @@ class DiscordGateway {
 
   private identify(ws: WebSocket): void {
     this.seq = null;
+    this.missedBase = this.readyOnce ? (this.lastReceivedAt ?? this.createdAt) : this.createdAt;
     const sent = this.send(ws, {
       op: 2,
       d: {
@@ -482,6 +496,7 @@ class DiscordGateway {
     if (typeof frame.s === "number") this.seq = frame.s;
     const type = frame.t;
     if (type === "RESUMED") {
+      this.missedBase = null;
       this.markReady();
       return;
     }
@@ -513,6 +528,8 @@ class DiscordGateway {
     this.attempt = 0;
     this.resumeAttempts = 0;
     this.resumedOnConnection = true;
+    this.readyOnce = true;
+    this.lastReceivedAt = Date.now();
     this.cappedWarned = false;
     this.log.info({}, "discord gateway ready");
   }
@@ -742,11 +759,13 @@ export function discordGateway(o: DiscordGatewayOptions): {
   start(): void;
   stop(): Promise<void>;
   state(): DiscordGatewayState;
+  missedSince(): number | null;
 } {
   const gateway = new DiscordGateway(o);
   return {
     start: () => gateway.start(),
     stop: () => gateway.stop(),
     state: () => gateway.state(),
+    missedSince: () => gateway.missedSince(),
   };
 }

@@ -124,6 +124,16 @@ export class Inbox {
     return best ? best.event : null;
   }
 
+  /** The highest vendor id remembered for a route, or null. */
+  lastVendorId(route: string): string | null {
+    let highest: string | null = null;
+    for (const record of this.keys.values()) {
+      if (record.route !== route) continue;
+      if (highest === null || compareOrder(record.vendor_id, highest) > 0) highest = record.vendor_id;
+    }
+    return highest;
+  }
+
   /** Mark an event as started: it stops waiting, its key stays. */
   started(event: InboxEvent): Promise<void> {
     return this.serialize(() => this.startedNow(event));

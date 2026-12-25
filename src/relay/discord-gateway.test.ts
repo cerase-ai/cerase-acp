@@ -371,6 +371,43 @@ describe("discordGateway", () => {
     expect(idsFirst.sort()).toEqual(idsSecond.sort());
   });
 
+  it("exposes the gateway's creation time before the first READY and the previous session's last received time after a new identify, always 60 seconds earlier, and nothing after a resume", async () => {
+    const world = await discordWorld({ cleanups, heartbeatIntervalMs: 25 });
+    const startedAt = Date.now();
+    const { gw, received } = startGateway(world, { backoffMs: { first: 10, max: 50 }, random: () => 0 });
+    const createdAt = Date.now();
+    const beforeReady = gw.missedSince();
+    expect(beforeReady).not.toBeNull();
+    expect(beforeReady!).toBeGreaterThanOrEqual(startedAt - 60_000);
+    expect(beforeReady!).toBeLessThanOrEqual(createdAt - 60_000);
+
+    gw.start();
+    await waitFor(() => gw.state().status === "ready", 2000, "ready");
+    expect(gw.missedSince()).toBe(beforeReady);
+
+    world.sendDispatch("MESSAGE_CREATE", { id: "one" });
+    await waitFor(() => received.length === 1, 2000, "dispatch");
+    const before = Date.now();
+    const beats = world.heartbeats.length;
+    await waitFor(() => world.heartbeats.length > beats, 2000, "heartbeat");
+    await delay(10);
+
+    world.cut(0, 4007);
+    await waitFor(() => world.identifies === 2 && gw.state().status === "ready", 2000, "reidentified");
+    const since = gw.missedSince();
+    expect(since).not.toBeNull();
+    expect(since!).toBeGreaterThanOrEqual(before - 60_000);
+    expect(since!).toBeLessThanOrEqual(Date.now() - 60_000);
+
+    world.cut(0, 4001);
+    await waitFor(() => world.resumes === 1 && gw.state().status === "ready", 2000, "resumed");
+    expect(gw.missedSince()).toBeNull();
+
+    world.sendOp(9, false);
+    await waitFor(() => world.identifies === 3 && gw.state().status === "ready", 2000, "reidentified after op 9");
+    expect(gw.missedSince()).not.toBeNull();
+  });
+
   it("logs neither the token, a message text nor Discord ids, and ignores a malformed frame with one warning", async () => {
     const plantedToken = "PLANTED_TOKEN_4f2a";
     const plantedText = "PLANTED_MESSAGE_TEXT_9b1c";

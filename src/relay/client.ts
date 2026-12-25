@@ -26,6 +26,7 @@ export interface RelayClientOptions {
   privateKey: KeyObject;
   inbox: Inbox;
   onMessage: (route: string) => unknown;
+  onConnected?: () => void;
   timings?: Partial<RelayTimings>;
   log?: Logger;
 }
@@ -90,6 +91,7 @@ export class RelayClient {
   private readonly privateKey: KeyObject;
   private readonly inbox: Inbox;
   private readonly onMessage: (route: string) => unknown;
+  private readonly onConnected?: () => void;
   private readonly timings: RelayTimings;
   private readonly log: Logger;
 
@@ -112,6 +114,7 @@ export class RelayClient {
     this.privateKey = options.privateKey;
     this.inbox = options.inbox;
     this.onMessage = options.onMessage;
+    this.onConnected = options.onConnected;
     this.timings = { ...DEFAULT_TIMINGS, ...options.timings };
     this.log = options.log ?? makeLogger("cerase-acp.relay.client");
     for (const copy of this.copies) this.connect(copy);
@@ -293,6 +296,7 @@ export class RelayClient {
 
   private handleReady(copy: CopyState, ws: WebSocket): void {
     if (copy.ws !== ws) return;
+    const hadCopy = this.copyConnected().length > 0;
     copy.connected = true;
     copy.draining = false;
     this.clearHandshakeTimer(copy);
@@ -307,6 +311,13 @@ export class RelayClient {
     }, this.timings.stableMs);
     this.log.info({ copy: copy.name }, "relay client connected");
     this.wakeCopyWaiters();
+    if (!hadCopy && this.copyConnected().length > 0 && this.onConnected) {
+      try {
+        this.onConnected();
+      } catch (error) {
+        this.log.warn({ code: errorCode(error) }, "relay client onConnected failed");
+      }
+    }
   }
 
   private handleClosing(copy: CopyState, ws: WebSocket): void {

@@ -8,7 +8,8 @@ import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
 import { checkDiscordApp, discordInbound } from "./discord.js";
 import { discordGateway } from "./discord-gateway.js";
-import { DISCORD_LINK_PATH, type DiscordApp, discordInstall } from "./discord-install.js";
+import { DISCORD_API, DISCORD_LINK_PATH, type DiscordApp, discordInstall } from "./discord-install.js";
+import { discordIdAt, discordIdTime, readMissed } from "./discord-missed.js";
 import { fileTransfers } from "./files.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
 import { linkOperations, telegramLinking } from "./linking.js";
@@ -16,7 +17,7 @@ import { RelayServer, type RelayTimings, VendorError } from "./server.js";
 import type { RelaySettings } from "./settings.js";
 import { slackWebhook } from "./slack.js";
 import { SLACK_LINK_PATH, type SlackApp, slackAppIsKnown, slackInstall } from "./slack-install.js";
-import { RouteStore, StoreError } from "./store.js";
+import { type Address, RouteStore, StoreError } from "./store.js";
 import { secretMatches, telegramAdmin, telegramApi, telegramWebhook } from "./telegram.js";
 import { Vault } from "./vault.js";
 
@@ -365,6 +366,53 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       log,
     });
     relay = currentRelay;
+
+    let discordMissed: { token: string; read: ReturnType<typeof readMissed> } | null = null;
+    let missedFetchChain: Promise<void> = Promise.resolve();
+    let missedFetchNextAt = 0;
+    const missedFetch: typeof fetch = (input, init) => {
+      const run = missedFetchChain.then(async () => {
+        const wait = missedFetchNextAt - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        missedFetchNextAt = Date.now() + 250;
+        return fetch(input, init);
+      });
+      missedFetchChain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    };
+    function missedReader(token: string): ReturnType<typeof readMissed> {
+      if (discordMissed === null || discordMissed.token !== token) {
+        discordMissed = {
+          token,
+          read: readMissed({
+            store: { routeAt: (address) => store.routeAt(address) },
+            relay: { deliver: (event) => currentRelay.deliver(event) },
+            baseUrl: options.discordBaseUrl ?? DISCORD_API,
+            token,
+            fetch: missedFetch,
+            log,
+          }),
+        };
+      }
+      return discordMissed.read;
+    }
+    if (!Object.hasOwn(apis, "discord")) {
+      apis.discord = {
+        async perform({ address, kind, args }, signal) {
+          if (signal.aborted) throw new VendorError("vendor_unavailable");
+          if (kind !== "missed") throw new VendorError("unknown_kind");
+          const after = args.after;
+          if (typeof after !== "string" || !/^\d{1,20}$/.test(after)) throw new VendorError("invalid");
+          const token = store.channel("discord")?.token;
+          if (typeof token !== "string" || token.length === 0) throw new VendorError("not_configured");
+          const count = await missedReader(token)(address, after);
+          return { result: { count } };
+        },
+      };
+    }
     const webhook = telegramWebhook({
       secret: () => {
         const channel = store.channel("telegram");
@@ -426,6 +474,19 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
 
     let discordSession: { token: string; gateway: ReturnType<typeof discordGateway> } | null = null;
     let discordSync: Promise<void> = Promise.resolve();
+    let missedQueue: Promise<void> = Promise.resolve();
+
+    function queueMissed(address: Address, after: string, token: string): void {
+      const read = missedReader(token);
+      missedQueue = missedQueue
+        .then(async () => {
+          await read(address, after);
+        })
+        .catch((error: unknown) => {
+          const code = error instanceof VendorError ? error.code : "unknown";
+          log.warn({ channel: "discord", code }, "discord missed read failed");
+        });
+    }
 
     function stopDiscordSession(): Promise<void> {
       const session = discordSession;
@@ -451,14 +512,36 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
           if (discordSession !== null && discordSession.token === token) return;
           await stopDiscordSession();
           if (stopped || draining) return;
-          const gateway = discordGateway({
+          const inbound = discordInbound({
+            store: { routeAt: (address) => store.routeAt(address) },
+            relay: { deliver: (event) => currentRelay.deliver(event) },
+            log,
+          });
+          let gateway: ReturnType<typeof discordGateway> | null = null;
+          gateway = discordGateway({
             token,
             intents: DISCORD_INTENTS,
-            onDispatch: discordInbound({
-              store: { routeAt: (address) => store.routeAt(address) },
-              relay: { deliver: (event) => currentRelay.deliver(event) },
-              log,
-            }),
+            onDispatch: (type, data) => {
+              inbound(type, data);
+              if (type !== "GUILD_CREATE") return;
+              const since = gateway?.missedSince() ?? null;
+              if (since === null) return;
+              const guild = typeof data.id === "string" ? data.id : null;
+              if (guild === null) return;
+              const channels = Array.isArray(data.channels) ? data.channels : [];
+              for (const item of channels) {
+                if (typeof item !== "object" || item === null) continue;
+                const channel = item as Record<string, unknown>;
+                const chat = typeof channel.id === "string" ? channel.id : null;
+                const last = typeof channel.last_message_id === "string" ? channel.last_message_id : null;
+                if (chat === null || last === null) continue;
+                const at = discordIdTime(last);
+                if (at === null || at <= since) continue;
+                const address: Address = { channel: "discord", workspace: guild, chat, topic: "" };
+                if (store.routeAt(address) === null) continue;
+                queueMissed(address, discordIdAt(since), token);
+              }
+            },
             ...(options.discordBaseUrl !== undefined ? { apiBase: options.discordBaseUrl } : {}),
             log,
           });

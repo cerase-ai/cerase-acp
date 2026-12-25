@@ -9,10 +9,14 @@
 import type { AgentConfig, CeraseAppPerson } from "../config.js";
 import { makeLogger } from "../logger.js";
 import { downloadFile, type FileLink, uploadFile } from "./box-files.js";
-import type { RelayClient } from "./client.js";
+import { type RelayClient, RelayOpError } from "./client.js";
+import { discordIdAt } from "./discord-missed.js";
 import type { Inbox, InboxEvent } from "./inbox.js";
 
 const logger = makeLogger("cerase-acp.relay.chats");
+const MISSED_WINDOW_MS = 47 * 60 * 60 * 1000;
+const MISSED_RETRY_MS = 10_000;
+const MISSED_RETRIES = 3;
 
 const CHOOSE_TOPIC = {
   it: "Scrivi nell'argomento del tuo assistente: ognuno ha il suo, e qui non legge nessuno.",
@@ -23,6 +27,7 @@ const CHOOSE_TOPIC = {
 export interface ChatLink extends FileLink {
   connected(): boolean;
   inbox(): Inbox | null;
+  onConnected?(listener: () => void): () => void;
 }
 
 export interface ChatMessage {
@@ -50,10 +55,15 @@ type Listener = (message: ChatMessage) => void;
 export class RelayChats {
   private owners = new Map<string, string>();
   private people = new Map<string, CeraseAppPerson>();
+  private discordRoutes = new Set<string>();
   private readonly listeners = new Map<string, Listener>();
   private readonly draining = new Map<string, Promise<void>>();
 
-  constructor(private readonly link: ChatLink) {}
+  constructor(private readonly link: ChatLink) {
+    this.link.onConnected?.(() => {
+      for (const route of this.discordRoutes) this.askMissed(route);
+    });
+  }
 
   op(route: string, kind: string, args: Record<string, unknown>): Promise<unknown> {
     return this.link.op(route, kind, args);
@@ -73,13 +83,45 @@ export class RelayChats {
 
   /** Take the routes of a configuration, and hand over what was waiting for them. */
   configure(agents: AgentConfig[], people: CeraseAppPerson[]): void {
+    const previous = new Set(this.owners.keys());
     this.owners = new Map(
       agents
         .filter((agent) => agent.transport === "cerase_app")
         .flatMap((agent) => agent.allowed_users.map((route) => [route, agent.id] as const)),
     );
     this.people = new Map(people.map((person) => [person.route, person]));
+    const discordRoutes = new Set<string>();
+    for (const agent of agents) {
+      if (agent.transport !== "cerase_app" || agent.channel !== "discord") continue;
+      for (const route of agent.allowed_users) discordRoutes.add(route);
+    }
+    this.discordRoutes = discordRoutes;
+    for (const route of discordRoutes) {
+      if (!previous.has(route)) this.askMissed(route);
+    }
     this.drainAll();
+  }
+
+  private askMissed(route: string): void {
+    const last = this.link.inbox()?.lastVendorId(route) ?? null;
+    const after = last ?? discordIdAt(Date.now() - MISSED_WINDOW_MS);
+    this.askMissedAfter(route, after, 0, false);
+  }
+
+  private askMissedAfter(route: string, after: string, attempt: number, logged: boolean): void {
+    void Promise.resolve()
+      .then(() => this.op(route, "missed", { after }))
+      .catch((error: unknown) => {
+        if (!logged) {
+          logger.warn(
+            { route, code: error instanceof RelayOpError ? error.code : "unknown" },
+            "discord missed read failed",
+          );
+        }
+        if (attempt >= MISSED_RETRIES) return;
+        const timer = setTimeout(() => this.askMissedAfter(route, after, attempt + 1, true), MISSED_RETRY_MS);
+        timer.unref?.();
+      });
   }
 
   /** Listen for one assistant's messages until the returned function is called. */
@@ -170,12 +212,18 @@ function fileOf(route: string, value: unknown): ChatFile[] {
 }
 
 /** The chats of the bridge's relay link, whose client changes with its configuration. */
-export function chatLink(link: { client(): RelayClient | null; inbox(): Inbox | null }): ChatLink {
+export function chatLink(link: {
+  client(): RelayClient | null;
+  inbox(): Inbox | null;
+  onConnected?(listener: () => void): () => void;
+}): ChatLink {
+  const onConnected = link.onConnected;
   return {
     op: (route, kind, args) =>
       link.client()?.op(route, kind, args) ?? Promise.reject(new Error("this box is not connected to a relay")),
     fileUrls: () => link.client()?.fileUrls() ?? [],
     connected: () => (link.client()?.copyConnected().length ?? 0) > 0,
     inbox: () => link.inbox(),
+    ...(onConnected === undefined ? {} : { onConnected: (listener: () => void) => onConnected(listener) }),
   };
 }

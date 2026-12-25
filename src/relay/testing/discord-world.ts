@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
 
-export type DiscordFailure = number | "network" | { status: number; retry_after?: number };
+export type DiscordFailure = number | "network" | { status: number; retry_after?: number; code?: number };
 
 export interface DiscordStartLimit {
   total: number;
@@ -96,6 +96,11 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
   const createChannelFailures: DiscordFailure[] = [];
   const createWebhookFailures: DiscordFailure[] = [];
   const deleteChannelFailures: DiscordFailure[] = [];
+  const deleteWebhookFailures: DiscordFailure[] = [];
+  const getWebhookFailures: DiscordFailure[] = [];
+  const channelGetFailures: DiscordFailure[] = [];
+  const messageFailures: DiscordFailure[] = [];
+  const patchChannelFailures: DiscordFailure[] = [];
   const leaveGuildFailures: DiscordFailure[] = [];
   const applicationRequests: Array<{ url: string; authorization: string | undefined }> = [];
   const tokenRequests: Array<{
@@ -127,6 +132,20 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     authorization: string | undefined;
   }> = [];
   const deleteChannelRequests: Array<{ channel: string; authorization: string | undefined }> = [];
+  const deleteWebhookRequests: Array<{ webhook: string; authorization: string | undefined }> = [];
+  const webhookGetRequests: Array<{ webhook: string; authorization: string | undefined }> = [];
+  const patchChannelRequests: Array<{
+    channel: string;
+    body: Record<string, unknown>;
+    authorization: string | undefined;
+  }> = [];
+  const channelGetRequests: Array<{ channel: string; authorization: string | undefined }> = [];
+  const messageRequests: Array<{
+    channel: string;
+    after: string | null;
+    limit: string | null;
+    authorization: string | undefined;
+  }> = [];
   const leaveRequests: Array<{ guild: string; authorization: string | undefined }> = [];
   const accessTokens: string[] = [];
   const leftGuilds: string[] = [];
@@ -145,9 +164,17 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
   const members = new Map<string, Set<string>>();
   const channels = new Map<
     string,
-    { id: string; name: string; guild: string; type: number; permission_overwrites: unknown[] }
+    {
+      id: string;
+      name: string;
+      guild: string;
+      type: number;
+      permission_overwrites: unknown[];
+      last_message_id: string | null;
+    }
   >();
   const webhooks = new Map<string, { id: string; token: string; name: string; channel: string }>();
+  const messages = new Map<string, Array<Record<string, unknown>>>();
   const identifyPayloads: Array<Record<string, unknown>> = [];
   const heartbeats: Array<{ d: unknown }> = [];
   let identifies = 0;
@@ -207,6 +234,25 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
         t: "READY",
         d: { session_id: session.id, resume_gateway_url: resumeUrl() },
       });
+      for (const guild of guilds.values()) {
+        session.seq += 1;
+        sendJson(conn.ws, {
+          op: 0,
+          s: session.seq,
+          t: "GUILD_CREATE",
+          d: {
+            id: guild.id,
+            channels: [...channels.values()]
+              .filter((channel) => channel.guild === guild.id)
+              .map((channel) => ({
+                id: channel.id,
+                name: channel.name,
+                type: channel.type,
+                last_message_id: channel.last_message_id,
+              })),
+          },
+        });
+      }
       return;
     }
     if (op === 6) {
@@ -254,13 +300,66 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     }
     const status = typeof failure === "number" ? failure : failure.status;
     const retry = typeof failure === "object" ? failure.retry_after : undefined;
+    const code = typeof failure === "object" ? failure.code : undefined;
     response.writeHead(status, { "content-type": "application/json" });
-    response.end(JSON.stringify({ message: "error", ...(retry === undefined ? {} : { retry_after: retry }) }));
+    response.end(
+      JSON.stringify({
+        message: "error",
+        ...(retry === undefined ? {} : { retry_after: retry }),
+        ...(code === undefined ? {} : { code }),
+      }),
+    );
     return true;
   }
 
   function addGuild(guild: { id: string; name: string }): void {
     guilds.set(guild.id, { ...guild });
+  }
+
+  function addChannel(guildId: string, over: { id?: string; name?: string } = {}) {
+    if (!guilds.has(guildId)) addGuild({ id: guildId, name: guildId });
+    channelCounter += 1;
+    const id = over.id ?? String(900000000000000000n + BigInt(channelCounter));
+    const channel = {
+      id,
+      name: over.name ?? `channel-${channelCounter}`,
+      guild: guildId,
+      type: 0,
+      permission_overwrites: [] as unknown[],
+      last_message_id: null as string | null,
+    };
+    channels.set(id, channel);
+    return channel;
+  }
+
+  function postMessage(
+    channelId: string,
+    message: {
+      id: string;
+      content?: string;
+      author?: Record<string, unknown>;
+      webhook_id?: string;
+      type?: number;
+      attachments?: unknown[];
+    },
+  ): Record<string, unknown> {
+    const channel = channels.get(channelId);
+    const full: Record<string, unknown> = {
+      id: message.id,
+      channel_id: channelId,
+      content: message.content ?? "",
+      author: message.author ?? { id: "200000000000000001", username: "ada_prova", bot: false },
+      ...(message.webhook_id === undefined ? {} : { webhook_id: message.webhook_id }),
+      ...(message.type === undefined ? {} : { type: message.type }),
+      ...(message.attachments === undefined ? {} : { attachments: message.attachments }),
+    };
+    const list = messages.get(channelId) ?? [];
+    list.push(full);
+    messages.set(channelId, list);
+    if (channel && (channel.last_message_id === null || BigInt(message.id) > BigInt(channel.last_message_id))) {
+      channel.last_message_id = message.id;
+    }
+    return full;
   }
 
   function addMember(guildId: string, userId: string): void {
@@ -504,9 +603,50 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
       const name = typeof body.name === "string" ? body.name : "";
       const type = typeof body.type === "number" ? body.type : 0;
       const permission_overwrites = Array.isArray(body.permission_overwrites) ? body.permission_overwrites : [];
-      channels.set(id, { id, name, guild, type, permission_overwrites });
+      channels.set(id, {
+        id,
+        name,
+        guild,
+        type,
+        permission_overwrites,
+        last_message_id: null,
+      });
       response.writeHead(201, { "content-type": "application/json" });
       response.end(JSON.stringify({ id, name, type, guild_id: guild, permission_overwrites }));
+      return;
+    }
+    const messagesMatch = /\/channels\/([^/]+)\/messages$/.exec(pathname);
+    if (request.method === "GET" && messagesMatch) {
+      const channel = decodeURIComponent(messagesMatch[1]!);
+      const query = new URL(request.url ?? "/", "http://127.0.0.1").searchParams;
+      const after = query.get("after");
+      const limit = query.get("limit");
+      messageRequests.push({
+        channel,
+        after,
+        limit,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(messageFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      if (!channels.has(channel)) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Channel" }));
+        return;
+      }
+      const cursor = after === null ? 0n : BigInt(after);
+      const max = limit === null ? 100 : Math.max(1, Math.min(100, Number(limit)));
+      const selected = [...(messages.get(channel) ?? [])]
+        .filter((item) => BigInt(String(item.id)) > cursor)
+        .sort((left, right) => (BigInt(String(left.id)) < BigInt(String(right.id)) ? -1 : 1))
+        .slice(0, max)
+        .reverse();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(selected));
       return;
     }
     const webhooksMatch = /\/channels\/([^/]+)\/webhooks$/.exec(pathname);
@@ -550,9 +690,124 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
       response.end(JSON.stringify({ id, token: webhookToken, name, channel_id: channel }));
       return;
     }
-    const deleteChannelMatch = /\/channels\/([^/]+)$/.exec(pathname);
-    if (request.method === "DELETE" && deleteChannelMatch) {
-      const channel = decodeURIComponent(deleteChannelMatch[1]!);
+    const webhookMatch = /\/webhooks\/([^/]+)$/.exec(pathname);
+    if (request.method === "GET" && webhookMatch) {
+      const webhook = decodeURIComponent(webhookMatch[1]!);
+      webhookGetRequests.push({
+        webhook,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(getWebhookFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      const found = webhooks.get(webhook);
+      if (!found) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Webhook" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: found.id, channel_id: found.channel, name: found.name }));
+      return;
+    }
+    if (request.method === "DELETE" && webhookMatch) {
+      const webhook = decodeURIComponent(webhookMatch[1]!);
+      deleteWebhookRequests.push({
+        webhook,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(deleteWebhookFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      if (!webhooks.has(webhook)) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Webhook" }));
+        return;
+      }
+      webhooks.delete(webhook);
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    const channelMatch = /\/channels\/([^/]+)$/.exec(pathname);
+    if (request.method === "GET" && channelMatch) {
+      const channel = decodeURIComponent(channelMatch[1]!);
+      channelGetRequests.push({
+        channel,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(channelGetFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      const found = channels.get(channel);
+      if (!found) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Channel" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: found.id,
+          name: found.name,
+          type: found.type,
+          guild_id: found.guild,
+          last_message_id: found.last_message_id,
+        }),
+      );
+      return;
+    }
+    if (request.method === "PATCH" && channelMatch) {
+      const channel = decodeURIComponent(channelMatch[1]!);
+      const raw = await readBody(request);
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (isRecord(parsed)) body = parsed;
+      } catch {
+        body = {};
+      }
+      patchChannelRequests.push({
+        channel,
+        body,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(patchChannelFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      const found = channels.get(channel);
+      if (!found) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Channel" }));
+        return;
+      }
+      if (typeof body.name === "string") found.name = body.name;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: found.id,
+          name: found.name,
+          type: found.type,
+          guild_id: found.guild,
+          last_message_id: found.last_message_id,
+        }),
+      );
+      return;
+    }
+    if (request.method === "DELETE" && channelMatch) {
+      const channel = decodeURIComponent(channelMatch[1]!);
       deleteChannelRequests.push({
         channel,
         authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
@@ -646,6 +901,26 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
 
   function failNextDeleteChannel(failure: DiscordFailure): void {
     deleteChannelFailures.push(failure);
+  }
+
+  function failNextDeleteWebhook(failure: DiscordFailure): void {
+    deleteWebhookFailures.push(failure);
+  }
+
+  function failNextGetWebhook(failure: DiscordFailure): void {
+    getWebhookFailures.push(failure);
+  }
+
+  function failNextChannelGet(failure: DiscordFailure): void {
+    channelGetFailures.push(failure);
+  }
+
+  function failNextMessages(failure: DiscordFailure): void {
+    messageFailures.push(failure);
+  }
+
+  function failNextPatchChannel(failure: DiscordFailure): void {
+    patchChannelFailures.push(failure);
   }
 
   function failNextLeaveGuild(failure: DiscordFailure): void {
@@ -756,6 +1031,11 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     channelRequests,
     webhookRequests,
     deleteChannelRequests,
+    deleteWebhookRequests,
+    webhookGetRequests,
+    patchChannelRequests,
+    channelGetRequests,
+    messageRequests,
     leaveRequests,
     accessTokens,
     leftGuilds,
@@ -763,6 +1043,7 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     members,
     channels,
     webhooks,
+    messages,
     agreeGuild,
     agreeServer: agreeGuild,
     agreedGuild: agreeGuild,
@@ -770,6 +1051,8 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     agreePerson,
     agreedPerson: agreePerson,
     addGuild,
+    addChannel,
+    postMessage,
     addMember,
     join: addMember,
     failNextRevoke,
@@ -778,6 +1061,11 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     failNextCreateChannel,
     failNextCreateWebhook,
     failNextDeleteChannel,
+    failNextDeleteWebhook,
+    failNextGetWebhook,
+    failNextChannelGet,
+    failNextMessages,
+    failNextPatchChannel,
     failNextLeaveGuild,
     get apiBase() {
       return `http://127.0.0.1:${port}`;

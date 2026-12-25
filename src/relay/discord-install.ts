@@ -15,6 +15,7 @@ export const DISCORD_LINK_PATH = "/hooks/discord/link";
 export const DISCORD_RETURN_PATH = "/hooks/discord/linked";
 const LINK_PATTERN = /^[A-Za-z0-9_-]{24}$/;
 const CALL_TIMEOUT_MS = 8_000;
+const GONE_ACCESS_CODES = new Set([50001, 50013]);
 
 const VIEW_CHANNEL = 1 << 10;
 const SEND_MESSAGES = 1 << 11;
@@ -113,6 +114,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function isMissingAccess(value: unknown): boolean {
+  return isRecord(value) && typeof value.code === "number" && GONE_ACCESS_CODES.has(value.code);
 }
 
 function languageOf(value: string | undefined): Language {
@@ -294,6 +299,76 @@ export async function discordDeleteChannel(baseUrl: string, botToken: string, ch
     path: `/channels/${encodeURIComponent(channel)}`,
     headers: { Authorization: `Bot ${botToken}` },
   });
+  if (answer.status < 200 || answer.status >= 300) throw failure(answer.status, answer.value);
+}
+
+export async function discordChannel(
+  baseUrl: string,
+  botToken: string,
+  channel: string,
+): Promise<{ id: string; name: string } | null> {
+  const answer = await request({
+    baseUrl,
+    method: "GET",
+    path: `/channels/${encodeURIComponent(channel)}`,
+    headers: { Authorization: `Bot ${botToken}` },
+  });
+  if (answer.status === 404 || (answer.status === 403 && isMissingAccess(answer.value))) return null;
+  if (answer.status < 200 || answer.status >= 300) throw failure(answer.status, answer.value);
+  const id = isRecord(answer.value) ? text(answer.value.id) : null;
+  const name = isRecord(answer.value) ? text(answer.value.name) : null;
+  if (id === null || name === null) throw new VendorError("vendor_unavailable");
+  return { id, name };
+}
+
+export type DiscordRenameResult = "renamed" | "not_found" | "missing_access";
+
+export async function discordRenameChannel(
+  baseUrl: string,
+  botToken: string,
+  channel: string,
+  name: string,
+): Promise<DiscordRenameResult> {
+  const answer = await request({
+    baseUrl,
+    method: "PATCH",
+    path: `/channels/${encodeURIComponent(channel)}`,
+    headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (answer.status === 404) return "not_found";
+  if (answer.status === 403 && isMissingAccess(answer.value)) return "missing_access";
+  if (answer.status < 200 || answer.status >= 300) throw failure(answer.status, answer.value);
+  return "renamed";
+}
+
+export async function discordWebhook(
+  baseUrl: string,
+  botToken: string,
+  webhook: string,
+): Promise<{ id: string; channel_id: string } | null> {
+  const answer = await request({
+    baseUrl,
+    method: "GET",
+    path: `/webhooks/${encodeURIComponent(webhook)}`,
+    headers: { Authorization: `Bot ${botToken}` },
+  });
+  if (answer.status === 404 || (answer.status === 403 && isMissingAccess(answer.value))) return null;
+  if (answer.status < 200 || answer.status >= 300) throw failure(answer.status, answer.value);
+  const id = isRecord(answer.value) ? text(answer.value.id) : null;
+  const channel = isRecord(answer.value) ? text(answer.value.channel_id) : null;
+  if (id === null || channel === null) throw new VendorError("vendor_unavailable");
+  return { id, channel_id: channel };
+}
+
+export async function discordDeleteWebhook(baseUrl: string, botToken: string, webhook: string): Promise<void> {
+  const answer = await request({
+    baseUrl,
+    method: "DELETE",
+    path: `/webhooks/${encodeURIComponent(webhook)}`,
+    headers: { Authorization: `Bot ${botToken}` },
+  });
+  if (answer.status === 404 || (answer.status === 403 && isMissingAccess(answer.value))) return;
   if (answer.status < 200 || answer.status >= 300) throw failure(answer.status, answer.value);
 }
 

@@ -140,12 +140,15 @@ async function world(
   }
   const call = (machine: string, kind: string, args: Record<string, unknown>) =>
     clients.get(machine)!.op("", kind, args) as Promise<Record<string, unknown>>;
+  const callRoute = (machine: string, route: string, kind: string, args: Record<string, unknown>) =>
+    clients.get(machine)!.op(route, kind, args) as Promise<Record<string, unknown>>;
   return {
     discord,
     store,
     lines,
     admin,
     call,
+    callRoute,
     browser: () => browser(app.port),
     start: (machine: string, subject: "server" | "person", language = "it", person?: string) =>
       call(machine, "link.start", {
@@ -691,6 +694,243 @@ describe("a Discord channel and route opened by the machine", () => {
     expect(w.discord.deleteChannelRequests).toHaveLength(2);
     expect(w.discord.channels.size).toBe(0);
     expect(await pg.query("SELECT 1 FROM routes")).toEqual([]);
+  }, 20000);
+
+  it("renames the channel with the same normalisation, and refuses another machine or a route outside Discord", async () => {
+    const w = await configured([
+      { machine: "m1", company: "Example Org" },
+      { machine: "m2", company: "Other Example" },
+    ]);
+    await bindServer(w, "m1");
+    w.discord.addMember(GUILD.id, USER.id);
+    const opened = await w.call("m1", "channel.open", channelArgs());
+    const route = String(opened.route);
+    const chat = String(opened.chat);
+
+    const name = `New Big Assistant ${"A".repeat(150)}`;
+    expect(await w.call("m1", "channel.rename", { channel: "discord", route, name })).toEqual({});
+    const patched = w.discord.patchChannelRequests.at(-1)!;
+    expect(patched.channel).toBe(chat);
+    expect(patched.authorization).toBe(`Bot ${TOKEN}`);
+    expect(patched.body).toEqual({ name: name.toLowerCase().replaceAll(" ", "-").slice(0, 100) });
+    expect(String(patched.body.name).length).toBe(100);
+
+    const before = w.discord.patchChannelRequests.length;
+    await expect(w.call("m2", "channel.rename", { channel: "discord", route, name: "Other" })).rejects.toMatchObject({
+      code: "route_refused",
+    });
+    await expect(w.call("m1", "channel.rename", { channel: "discord", route, name: "" })).rejects.toMatchObject({
+      code: "invalid",
+    });
+    await expect(
+      w.call("m1", "channel.rename", { channel: "discord", route: "missing", name: "Name" }),
+    ).rejects.toMatchObject({ code: "route_refused" });
+    const slack = await w.store.addRoute({
+      machine: "m1",
+      person: "p1",
+      assistant: "a1",
+      language: "it",
+      address: { channel: "slack", workspace: "", chat: "C1", topic: "" },
+    });
+    await expect(
+      w.call("m1", "channel.rename", { channel: "discord", route: slack.route, name: "Name" }),
+    ).rejects.toMatchObject({ code: "route_refused" });
+    expect(w.discord.patchChannelRequests).toHaveLength(before);
+  }, 20000);
+
+  it("closes the channel, deletes its webhook and renames it closed, treating a repeat or a missing Discord channel as success", async () => {
+    const w = await configured([
+      { machine: "m1", company: "Example Org" },
+      { machine: "m2", company: "Other Example" },
+    ]);
+    await bindServer(w, "m1");
+    w.discord.addMember(GUILD.id, USER.id);
+
+    const opened = await w.call("m1", "channel.open", channelArgs());
+    const route = String(opened.route);
+    const chat = String(opened.chat);
+    const hook = opened.webhook as { id: string; token: string };
+    w.discord.postMessage(chat, { id: "700000000000000001", content: "kept in Discord" });
+
+    await expect(
+      w.call("m2", "channel.close", { channel: "discord", route, webhook_id: hook.id }),
+    ).rejects.toMatchObject({ code: "route_refused" });
+    expect(w.discord.deleteWebhookRequests).toHaveLength(0);
+
+    expect(await w.call("m1", "channel.close", { channel: "discord", route, webhook_id: hook.id })).toEqual({});
+    expect(await pg.query("SELECT 1 FROM routes")).toEqual([]);
+    expect(w.discord.webhooks.has(hook.id)).toBe(false);
+    expect(w.discord.deleteWebhookRequests.at(-1)).toEqual({ webhook: hook.id, authorization: `Bot ${TOKEN}` });
+    expect(w.discord.channelGetRequests.at(-1)).toMatchObject({ channel: chat, authorization: `Bot ${TOKEN}` });
+    expect(w.discord.patchChannelRequests.at(-1)?.body).toEqual({ name: "chiuso-my-assistant" });
+    expect(w.discord.channels.get(chat)?.name).toBe("chiuso-my-assistant");
+    expect(w.discord.messages.get(chat)).toHaveLength(1);
+
+    expect(await w.call("m1", "channel.close", { channel: "discord", route, webhook_id: hook.id })).toEqual({});
+
+    const english = await w.call("m1", "channel.open", channelArgs({ name: "Other Assistant", language: "en" }));
+    const englishHook = english.webhook as { id: string; token: string };
+    expect(
+      await w.call("m1", "channel.close", {
+        channel: "discord",
+        route: String(english.route),
+        webhook_id: englishHook.id,
+      }),
+    ).toEqual({});
+    expect(w.discord.channels.get(String(english.chat))?.name).toBe("closed-other-assistant");
+
+    const gone = await w.call("m1", "channel.open", channelArgs({ name: "Gone Assistant" }));
+    const goneHook = gone.webhook as { id: string; token: string };
+    w.discord.channels.delete(String(gone.chat));
+    w.discord.webhooks.delete(goneHook.id);
+    expect(
+      await w.call("m1", "channel.close", {
+        channel: "discord",
+        route: String(gone.route),
+        webhook_id: goneHook.id,
+      }),
+    ).toEqual({});
+    expect(await pg.query("SELECT 1 FROM routes")).toEqual([]);
+    expect(w.discord.patchChannelRequests.filter((request) => request.channel === String(gone.chat))).toHaveLength(0);
+  }, 20000);
+
+  it("refuses to delete another channel's webhook and leaves both routes alone", async () => {
+    const otherGuild = { id: "300000000000000002", name: "Other Guild HQ" };
+    const w = await configured([
+      { machine: "m1", company: "Example Org" },
+      { machine: "m2", company: "Other Example" },
+    ]);
+    await bindServer(w, "m1");
+    await bindServer(w, "m2", otherGuild);
+    w.discord.addMember(GUILD.id, USER.id);
+    w.discord.addMember(otherGuild.id, USER.id);
+    const first = await w.call("m1", "channel.open", channelArgs());
+    const second = await w.call(
+      "m2",
+      "channel.open",
+      channelArgs({ workspace: otherGuild.id, name: "Other Assistant" }),
+    );
+    const secondHook = second.webhook as { id: string; token: string };
+
+    await expect(
+      w.call("m1", "channel.close", {
+        channel: "discord",
+        route: String(first.route),
+        webhook_id: secondHook.id,
+      }),
+    ).rejects.toMatchObject({ code: "route_refused" });
+    expect(w.discord.webhookGetRequests.at(-1)?.webhook).toBe(secondHook.id);
+    expect(w.discord.webhooks.has(secondHook.id)).toBe(true);
+    expect(w.discord.deleteWebhookRequests).toHaveLength(0);
+    const routes = await pg.query<{ route: string }>("SELECT route FROM routes ORDER BY route");
+    expect(routes.map((row) => row.route).sort()).toEqual([String(first.route), String(second.route)].sort());
+  }, 20000);
+
+  it("removes the route when Discord says the channel is gone on rename, but keeps it on a 403", async () => {
+    const w = await configured([{ machine: "m1", company: "Example Org" }]);
+    await bindServer(w, "m1");
+    w.discord.addMember(GUILD.id, USER.id);
+
+    const gone = await w.call("m1", "channel.open", channelArgs({ name: "Gone" }));
+    w.discord.failNextPatchChannel(404);
+    await expect(
+      w.call("m1", "channel.rename", { channel: "discord", route: String(gone.route), name: "Renamed" }),
+    ).rejects.toMatchObject({ code: "route_refused" });
+    expect(await pg.query("SELECT 1 FROM routes WHERE route = $1", [String(gone.route)])).toEqual([]);
+
+    for (const failure of [403, { status: 403, code: 50013 }] as const) {
+      const kept = await w.call("m1", "channel.open", channelArgs({ name: "Kept" }));
+      w.discord.failNextPatchChannel(failure);
+      await expect(
+        w.call("m1", "channel.rename", { channel: "discord", route: String(kept.route), name: "Renamed" }),
+      ).rejects.toMatchObject({ code: "refused" });
+      expect(await pg.query("SELECT 1 FROM routes WHERE route = $1", [String(kept.route)])).toHaveLength(1);
+      await w.call("m1", "route.drop", { route: kept.route });
+    }
+  }, 20000);
+
+  it("removes the route when closing sees a missing channel, webhook or permission, and keeps it on limits, refusals, server or network failures", async () => {
+    const w = await configured([{ machine: "m1", company: "Example Org" }]);
+    await bindServer(w, "m1");
+    w.discord.addMember(GUILD.id, USER.id);
+    const targets = ["channel", "webhookGet", "webhookDelete", "rename"] as const;
+    const inject = (target: (typeof targets)[number], failure: Parameters<typeof w.discord.failNextChannelGet>[0]) => {
+      if (target === "channel") w.discord.failNextChannelGet(failure);
+      else if (target === "webhookGet") w.discord.failNextGetWebhook(failure);
+      else if (target === "webhookDelete") w.discord.failNextDeleteWebhook(failure);
+      else w.discord.failNextPatchChannel(failure);
+    };
+    let counter = 0;
+    const open = async () => {
+      counter += 1;
+      const opened = await w.call("m1", "channel.open", channelArgs({ name: `Close ${counter}` }));
+      return {
+        route: String(opened.route),
+        webhook: (opened.webhook as { id: string }).id,
+      };
+    };
+
+    for (const failure of [{ status: 403, code: 50001 }, { status: 403, code: 50013 }, 404] as const) {
+      for (const target of targets) {
+        const channel = await open();
+        inject(target, failure);
+        expect(
+          await w.call("m1", "channel.close", {
+            channel: "discord",
+            route: channel.route,
+            webhook_id: channel.webhook,
+          }),
+        ).toEqual({});
+        expect(await pg.query("SELECT 1 FROM routes WHERE route = $1", [channel.route])).toEqual([]);
+      }
+    }
+
+    for (const [failure, code] of [
+      [{ status: 429, retry_after: 0.01 }, "rate_limited"],
+      [401, "refused"],
+      [500, "vendor_unavailable"],
+      ["network", "vendor_unavailable"],
+    ] as const) {
+      for (const target of targets) {
+        const channel = await open();
+        inject(target, failure);
+        await expect(
+          w.call("m1", "channel.close", {
+            channel: "discord",
+            route: channel.route,
+            webhook_id: channel.webhook,
+          }),
+        ).rejects.toMatchObject({ code });
+        expect(await pg.query("SELECT 1 FROM routes WHERE route = $1", [channel.route])).toHaveLength(1);
+        await w.call("m1", "route.drop", { route: channel.route });
+      }
+    }
+  }, 30000);
+
+  it("reads missed messages for this machine's Discord route only, with a valid after id", async () => {
+    const w = await configured([
+      { machine: "m1", company: "Example Org" },
+      { machine: "m2", company: "Other Example" },
+    ]);
+    await bindServer(w, "m1");
+    w.discord.addMember(GUILD.id, USER.id);
+    const opened = await w.call("m1", "channel.open", channelArgs());
+    const route = String(opened.route);
+
+    await expect(w.callRoute("m2", route, "missed", { after: "0" })).rejects.toMatchObject({ code: "route_refused" });
+    await expect(w.callRoute("m1", route, "missed", { after: "not-a-number" })).rejects.toMatchObject({
+      code: "invalid",
+    });
+    await expect(w.callRoute("m1", route, "missed", { after: "1".repeat(21) })).rejects.toMatchObject({
+      code: "invalid",
+    });
+    await expect(w.callRoute("m1", route, "other", { after: "0" })).rejects.toMatchObject({ code: "unknown_kind" });
+    const result = await w.callRoute("m1", route, "missed", { after: "0" });
+    expect(result.count).toBe(0);
+    expect(w.discord.messageRequests.at(-1)).toMatchObject({
+      channel: String(opened.chat),
+      authorization: `Bot ${TOKEN}`,
+    });
   }, 20000);
 
   it("maps Discord refusals and rate limits without leaking ids, names or tokens", async () => {

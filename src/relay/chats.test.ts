@@ -12,6 +12,7 @@ import { KEPT_MESSAGE_MAX_AGE_MS } from "../pending-messages.js";
 import { createTelegramRelayAdapter } from "../telegram-relay-adapter.js";
 import { type ChatLink, RelayChats } from "./chats.js";
 import { RelayOpError } from "./client.js";
+import { discordIdAt } from "./discord-missed.js";
 import { Inbox } from "./inbox.js";
 
 vi.mock("../workspace-files.js", () => ({ writeAgentWorkspaceFile: vi.fn(async () => {}) }));
@@ -30,6 +31,7 @@ let up: boolean;
 let ops: Array<{ route: string; kind: string; args: Record<string, unknown> }>;
 let answers: Array<unknown>;
 let link: ChatLink;
+let connectListeners: Array<() => void>;
 let next = 1;
 
 beforeEach(async () => {
@@ -38,10 +40,18 @@ beforeEach(async () => {
   up = true;
   ops = [];
   answers = [];
+  connectListeners = [];
   link = {
     inbox: () => inbox,
     connected: () => up,
     fileUrls: () => [],
+    onConnected: (listener) => {
+      connectListeners.push(listener);
+      return () => {
+        const index = connectListeners.indexOf(listener);
+        if (index >= 0) connectListeners.splice(index, 1);
+      };
+    },
     async op(route, kind, args) {
       ops.push({ route, kind, args });
       const answer = answers.shift();
@@ -52,12 +62,135 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
 
 function agent(id: string, routes: string[]): AgentConfig {
   return { id, channel: "telegram", transport: "cerase_app", allowed_users: routes } as unknown as AgentConfig;
 }
+
+function discordAgent(id: string, routes: string[]): AgentConfig {
+  return { id, channel: "discord", transport: "cerase_app", allowed_users: routes } as unknown as AgentConfig;
+}
+
+describe("missed Discord messages", () => {
+  it("asks for a new Discord route, after the last remembered id or 47 hours ago, and again when a copy returns", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const chats = new RelayChats(link);
+    chats.configure([agent("tg", ["route-tg"]), discordAgent("dc", ["route-dc"])], []);
+    await flush();
+    expect(ops).toEqual([
+      { route: "route-dc", kind: "missed", args: { after: discordIdAt(Date.now() - 47 * 60 * 60 * 1000) } },
+    ]);
+
+    await inbox.accept({
+      t: "event",
+      id: "dc-1",
+      channel: "discord",
+      route: "route-dc",
+      vendor_id: "500000000000000000",
+      order: "500000000000000000",
+      sent_at: Date.now(),
+      payload: { type: "message", text: "hello" },
+    });
+    chats.configure([agent("tg", ["route-tg"]), discordAgent("dc", ["route-dc", "route-dc-2"])], []);
+    await flush();
+    expect(ops).toHaveLength(2);
+    expect(ops[1]).toEqual({
+      route: "route-dc-2",
+      kind: "missed",
+      args: { after: discordIdAt(Date.now() - 47 * 60 * 60 * 1000) },
+    });
+
+    await inbox.accept({
+      t: "event",
+      id: "dc-2",
+      channel: "discord",
+      route: "route-dc-2",
+      vendor_id: "700000000000000000",
+      order: "700000000000000000",
+      sent_at: Date.now(),
+      payload: { type: "message", text: "there" },
+    });
+    chats.configure([agent("tg", ["route-tg"]), discordAgent("dc", ["route-dc", "route-dc-2"])], []);
+    await flush();
+    expect(ops).toHaveLength(2);
+
+    for (const listener of connectListeners) listener();
+    await flush();
+    expect(ops).toHaveLength(4);
+    expect(ops[2]).toEqual({
+      route: "route-dc",
+      kind: "missed",
+      args: { after: "500000000000000000" },
+    });
+    expect(ops[3]).toEqual({
+      route: "route-dc-2",
+      kind: "missed",
+      args: { after: "700000000000000000" },
+    });
+  });
+
+  it("keeps the first after id through its retries even when a live message arrives", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    answers = [new RelayOpError("vendor_unavailable")];
+    const chats = new RelayChats(link);
+    chats.configure([discordAgent("dc", ["route-dc"])], []);
+    await flush();
+    expect(ops).toHaveLength(1);
+    const firstAfter = ops[0]!.args.after;
+
+    await inbox.accept({
+      t: "event",
+      id: "live-1",
+      channel: "discord",
+      route: "route-dc",
+      vendor_id: "900000000000000000",
+      order: "900000000000000000",
+      sent_at: Date.now(),
+      payload: { type: "message", text: "live" },
+    });
+    expect(inbox.lastVendorId("route-dc")).toBe("900000000000000000");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flush();
+    expect(ops).toHaveLength(2);
+    expect(ops[1]).toEqual({ route: "route-dc", kind: "missed", args: { after: firstAfter } });
+  });
+
+  it("logs one failure and asks again at most three times, ten seconds apart", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    answers = [
+      new RelayOpError("vendor_unavailable"),
+      new RelayOpError("vendor_unavailable"),
+      new RelayOpError("vendor_unavailable"),
+      new RelayOpError("vendor_unavailable"),
+      new RelayOpError("vendor_unavailable"),
+    ];
+    const chats = new RelayChats(link);
+    chats.configure([discordAgent("dc", ["route-dc"])], []);
+    await flush();
+    expect(ops).toHaveLength(1);
+
+    for (let attempt = 2; attempt <= 4; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(9_999);
+      await flush();
+      expect(ops).toHaveLength(attempt - 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await flush();
+      expect(ops).toHaveLength(attempt);
+    }
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flush();
+    expect(ops).toHaveLength(4);
+    expect(ops.every((op) => op.kind === "missed" && op.route === "route-dc")).toBe(true);
+  });
+});
 
 function dispatcher() {
   return {

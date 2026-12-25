@@ -19,6 +19,7 @@ export interface RelayLink {
   client(): RelayClient | null;
   /** The messages kept on this box, once the link has been configured. */
   inbox(): Inbox | null;
+  onConnected(listener: () => void): () => void;
   stop(): Promise<void>;
 }
 
@@ -152,6 +153,17 @@ export function startRelayLink(options: RelayLinkOptions): RelayLink {
   let lastLoggedBadKey: string | null = null;
   let lastLoggedBadRelay: string | null = null;
   let inboxFailed = false;
+  const connectedListeners = new Set<() => void>();
+
+  function notifyConnected(): void {
+    for (const listener of [...connectedListeners]) {
+      try {
+        listener();
+      } catch {
+        log.warn({}, "relay link connection listener failed");
+      }
+    }
+  }
 
   function logBad(file: "key.pem" | "relay.json", signature: string, reason: string): void {
     const slot = file === "key.pem" ? "key" : "relay";
@@ -254,6 +266,7 @@ export function startRelayLink(options: RelayLinkOptions): RelayLink {
       privateKey: key.key,
       inbox: opened,
       onMessage,
+      onConnected: notifyConnected,
       timings: options.timings,
       log,
     });
@@ -313,6 +326,12 @@ export function startRelayLink(options: RelayLinkOptions): RelayLink {
     },
     inbox(): Inbox | null {
       return inbox;
+    },
+    onConnected(listener: () => void): () => void {
+      connectedListeners.add(listener);
+      return () => {
+        connectedListeners.delete(listener);
+      };
     },
     stop,
   };

@@ -7,14 +7,18 @@ import type { Logger } from "pino";
 import {
   DISCORD_API,
   type DiscordApp,
+  discordChannel,
   discordCreateChannel,
   discordCreateWebhook,
   discordDeleteChannel,
+  discordDeleteWebhook,
   discordLeaveGuild,
   discordMember,
+  discordRenameChannel,
+  discordWebhook,
 } from "./discord-install.js";
 import { VendorError } from "./server.js";
-import { type Address, StoreError } from "./store.js";
+import { type Address, type Route, StoreError } from "./store.js";
 
 const ANSWER_PATTERN = /^link:([A-Za-z0-9_-]{24}):(yes|no)$/;
 const START_PATTERN = /^\/start(?:@\w+)?(?:\s+(\S+))?\s*$/;
@@ -71,6 +75,7 @@ export interface LinkStore {
     language: string;
     address: Address;
   }): Promise<{ route: string }>;
+  get(route: string): Route | null;
   removeRoute(machine: string, route: string): Promise<void>;
   leaveWorkspace(machine: string, channel: string, workspace: string): Promise<void>;
   dropLink(machine: string, link: string): Promise<void>;
@@ -202,6 +207,59 @@ export function linkOperations(o: {
             await discordDeleteChannel(baseUrl, app.token, chat).catch(() => {});
             throw error;
           }
+        }
+        case "channel.rename": {
+          if (args.channel !== "discord") throw new VendorError("invalid");
+          const routeId = reference(args.route);
+          const name = channelName(args.name);
+          const route = o.store.get(routeId);
+          if (route === null || route.machine !== machine || route.channel !== "discord") {
+            throw new VendorError("route_refused");
+          }
+          const app = o.discord?.() ?? null;
+          if (app === null) throw new VendorError("not_configured");
+          const renamed = await discordRenameChannel(
+            o.discordBaseUrl ?? DISCORD_API,
+            app.token,
+            route.address.chat,
+            name,
+          );
+          if (renamed === "not_found") {
+            await o.store.removeRoute(machine, routeId);
+            throw new VendorError("route_refused");
+          }
+          if (renamed === "missing_access") throw new VendorError("refused");
+          return {};
+        }
+        case "channel.close": {
+          if (args.channel !== "discord") throw new VendorError("invalid");
+          const routeId = reference(args.route);
+          const webhook = reference(args.webhook_id);
+          const route = o.store.get(routeId);
+          if (route === null) return {};
+          if (route.machine !== machine || route.channel !== "discord") {
+            throw new VendorError("route_refused");
+          }
+          const app = o.discord?.() ?? null;
+          if (app === null) throw new VendorError("not_configured");
+          const baseUrl = o.discordBaseUrl ?? DISCORD_API;
+          const found = await discordWebhook(baseUrl, app.token, webhook);
+          if (found !== null) {
+            if (found.channel_id !== route.address.chat) throw new VendorError("route_refused");
+            await discordDeleteWebhook(baseUrl, app.token, webhook);
+          }
+          const channel = await discordChannel(baseUrl, app.token, route.address.chat);
+          if (channel !== null) {
+            const prefix = route.language.toLowerCase().startsWith("it") ? "chiuso-" : "closed-";
+            await discordRenameChannel(
+              baseUrl,
+              app.token,
+              route.address.chat,
+              `${prefix}${channel.name}`.slice(0, 100),
+            );
+          }
+          await o.store.removeRoute(machine, routeId);
+          return {};
         }
         case "route.add": {
           // A channel the box made in its own workspace: on Slack the box holds the token that makes channels.
