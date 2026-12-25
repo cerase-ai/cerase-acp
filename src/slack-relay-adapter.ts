@@ -15,6 +15,7 @@ import { makeLogger } from "./logger.js";
 import { KEPT_MESSAGE_MAX_AGE_MS } from "./pending-messages.js";
 import type { ChatMessage, RelayChats } from "./relay/chats.js";
 import { slackChat } from "./slack-chat.js";
+import { readSlackText } from "./slack-text.js";
 import { slackWorkspace } from "./slack-workspace.js";
 import { detectLanguage } from "./turn-meta.js";
 
@@ -42,8 +43,9 @@ export function createSlackRelayAdapter(
       logger.info({ agentId: agent.id }, "a message from somebody this assistant takes no orders from was not read");
       return "";
     }
+    const text = readSlackText(message.text);
     if (Date.now() - message.sentAt > KEPT_MESSAGE_MAX_AGE_MS) {
-      const said = message.text || message.files.map((file) => file.name).join(", ");
+      const said = text || message.files.map((file) => file.name).join(", ");
       if (said) await dispatcher.tellKeptMessagesExpired(agent.id, route, [said]);
       return "";
     }
@@ -55,9 +57,9 @@ export function createSlackRelayAdapter(
       "slack",
       { headers: { Authorization: `Bearer ${token}` } },
     );
-    const notice = buildOversizeNotice(rejected, "slack", detectLanguage(message.text));
+    const notice = buildOversizeNotice(rejected, "slack", detectLanguage(text));
     if (notice) await dispatcher.sendSystemMessage(agent.id, route, notice);
-    return prependUploadMarker(message.text, stored);
+    return prependUploadMarker(text, stored);
   }
 
   return {

@@ -27,6 +27,7 @@ import {
 import type { ChatMessage, RelayChats } from "./relay/chats.js";
 import { RelayOpError } from "./relay/client.js";
 import { messageStatusLine } from "./status-line.js";
+import { TELEGRAM_MESSAGE_MAX_CHARS, telegramVisibleText, toTelegramHtml } from "./telegram-format.js";
 import { detectLanguage } from "./turn-meta.js";
 import { startTypingKeepalive } from "./typing-keepalive.js";
 
@@ -36,6 +37,10 @@ const SEND_ATTEMPTS = 3;
 const LONGEST_WAIT_MS = 60_000;
 const CAPTION_LIMIT = 1024;
 const MB = 1024 * 1024;
+
+// A relay `invalid` rejects the arguments before sending and a Telegram 400 is
+// mapped to `refused`: both prove the first message was not delivered.
+const MARKUP_REFUSAL_CODES = new Set(["invalid", "refused"]);
 
 const failed = (err: unknown): { ok: false; error: Error } => ({
   ok: false,
@@ -130,11 +135,26 @@ export function createTelegramRelayAdapter(agent: AgentConfig, dispatcher: Dispa
     ready: () => chats.connected(),
     makeSendTarget(route: string) {
       return async (chunk: string): Promise<DeliveryResult> => {
+        const html = toTelegramHtml(chunk);
+        if (telegramVisibleText(html).length > TELEGRAM_MESSAGE_MAX_CHARS) {
+          try {
+            await send(route, { text: chunk });
+            return { ok: true };
+          } catch (err) {
+            return failed(err);
+          }
+        }
         try {
-          await send(route, { text: chunk });
+          await send(route, { text: html, html: true });
           return { ok: true };
         } catch (err) {
-          return failed(err);
+          if (!(err instanceof RelayOpError) || !MARKUP_REFUSAL_CODES.has(err.code)) return failed(err);
+          try {
+            await send(route, { text: chunk });
+            return { ok: true };
+          } catch (plainErr) {
+            return failed(plainErr);
+          }
         }
       };
     },

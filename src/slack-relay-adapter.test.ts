@@ -165,14 +165,15 @@ describe("an assistant on the Cerase app of Slack", () => {
     expect(made[0]!.d.handleMessage.mock.calls).toEqual([["a1", "route-a1", "to the first"]]);
     expect(made[1]!.d.handleMessage.mock.calls).toEqual([["a2", "route-a2", "to the second"]]);
 
-    for (const { adapter, route } of made) expect(await adapter.makeSendTarget(route)("hello")).toEqual({ ok: true });
+    for (const { adapter, route } of made)
+      expect(await adapter.makeSendTarget(route)("**done**")).toEqual({ ok: true });
     expect(sent("chat.postMessage")).toEqual([
       {
         method: "chat.postMessage",
         token: `Bearer ${token}`,
         args: {
           channel: "G-a1",
-          text: "hello",
+          markdown_text: "**done**",
           username: "Name of a1",
           icon_url: "https://box.example.org/portraits/a1.png",
         },
@@ -180,8 +181,20 @@ describe("an assistant on the Cerase app of Slack", () => {
       {
         method: "chat.postMessage",
         token: `Bearer ${token}`,
-        args: { channel: "G-a2", text: "hello", username: "Name of a2" },
+        args: { channel: "G-a2", markdown_text: "**done**", username: "Name of a2" },
       },
+    ]);
+    for (const call of sent("chat.postMessage")) expect(call.args).not.toHaveProperty("text");
+  });
+
+  it("hands the assistant what the person sees, not Slack's markup", async () => {
+    const { chats, made } = await started(agent("a1"));
+    await arrives(chats, "route-a1", {
+      text: "write to <http://ada.rossi.mc|ada.rossi.mc><mailto:p@example.com|p@example.com> today",
+    });
+    await vi.waitFor(() => expect(made[0]!.d.handleMessage).toHaveBeenCalled());
+    expect(made[0]!.d.handleMessage.mock.calls).toEqual([
+      ["a1", "route-a1", "write to ada.rossi.mcp@example.com today"],
     ]);
   });
 

@@ -184,7 +184,10 @@ describe("Slack: blocks naming the platform, with a link button", () => {
       expect(message.blocks).toEqual([
         { type: "context", elements: [{ type: "plain_text", text: "Cerase", emoji: false }] },
         { type: "header", text: { type: "plain_text", text: "Richiesta di approvazione", emoji: false } },
-        { type: "section", text: { type: "plain_text", text: APPROVAL.body, emoji: false } },
+        {
+          type: "rich_text",
+          elements: [{ type: "rich_text_section", elements: [{ type: "text", text: APPROVAL.body }] }],
+        },
         {
           type: "actions",
           elements: [
@@ -198,15 +201,16 @@ describe("Slack: blocks naming the platform, with a link button", () => {
         },
       ]);
 
-      const [context, header, section, actions] = message.blocks as unknown as [
+      const [context, header, bodyBlock, actions] = message.blocks as unknown as [
         { elements?: Array<{ text?: string }> },
         { text?: { text?: string } },
-        { text?: { type?: string; text?: string } },
+        { type?: string; elements?: Array<{ elements?: Array<{ text?: string }> }> },
         { elements?: Array<{ url?: string }> },
       ];
       const namesPlatform = context.elements?.[0]?.text === PLATFORM_SENDER;
       const headsTitle = header.text?.text === APPROVAL.title;
-      const bodyPlain = section.text?.type === "plain_text" && section.text?.text === APPROVAL.body;
+      const bodyPlain =
+        bodyBlock.type === "rich_text" && bodyBlock.elements?.[0]?.elements?.[0]?.text === APPROVAL.body;
       const linkButton = actions.elements?.[0]?.url === APPROVAL.link!.url;
       const observed = `the bridge sends blocks ${namesPlatform ? "naming the platform" : "not naming the platform"}, ${headsTitle ? "the title" : "no title"}, ${bodyPlain ? "the body in plain text" : "the body not in plain text"} and ${linkButton ? "a link button" : "no link button"}`;
       expect(observed).toBe(row.expect);

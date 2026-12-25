@@ -7,6 +7,7 @@ import type { webApi } from "@slack/bolt";
 import type { ChatAdapter, DeliveryResult, OutgoingFile, StatusLine } from "./chat-adapter.js";
 import { type NoticeRef, type PlatformNotice, slackNoticeMessage } from "./platform-notice.js";
 import { messageStatusLine } from "./status-line.js";
+import { toChatText } from "./workspace-chat-format.js";
 
 /**
  * The refusals that mean this file cannot be uploaded by this app: a token
@@ -50,7 +51,8 @@ export function slackChat(o: {
     makeSendTarget(userId: string) {
       return async (chunk: string): Promise<DeliveryResult> => {
         try {
-          await o.client().chat.postMessage({ channel: o.postTo(userId), text: chunk, ...o.author });
+          // Slack reads Markdown in markdown_text and refuses it beside text.
+          await o.client().chat.postMessage({ channel: o.postTo(userId), markdown_text: chunk, ...o.author });
           return { ok: true };
         } catch (err) {
           return failed(err);
@@ -129,7 +131,8 @@ export function slackChat(o: {
           channel_id: await o.uploadTo(userId),
           file: file.bytes,
           filename: file.name,
-          ...(file.caption !== undefined ? { initial_comment: file.caption } : {}),
+          // initial_comment takes Slack's own markup, not Markdown.
+          ...(file.caption !== undefined ? { initial_comment: toChatText(file.caption) } : {}),
         });
         return { ok: true };
       } catch (err) {

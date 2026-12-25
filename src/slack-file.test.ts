@@ -15,6 +15,7 @@ const sdk = vi.hoisted(() => ({
   uploads: [] as Array<Record<string, unknown>>,
   openFail: undefined as unknown,
   uploadFail: undefined as unknown,
+  messageHandler: undefined as undefined | ((args: { message: Record<string, unknown> }) => Promise<void>),
 }));
 
 vi.mock("@slack/bolt", () => {
@@ -35,7 +36,9 @@ vi.mock("@slack/bolt", () => {
         },
       },
     };
-    message() {}
+    message(handler: (args: { message: Record<string, unknown> }) => Promise<void>) {
+      sdk.messageHandler = handler;
+    }
     action() {}
     error() {}
     async start() {}
@@ -58,7 +61,7 @@ const AGENT: AgentConfig = {
 const CAPTIONED: OutgoingFile = {
   name: "offerta.pdf",
   bytes: Buffer.from("%PDF-1.4 not a real pdf"),
-  caption: "Ecco l'offerta.",
+  caption: "Ecco **l'offerta**.",
 };
 
 const BARE: OutgoingFile = { name: "offerta.pdf", bytes: Buffer.from("%PDF-1.4 not a real pdf") };
@@ -87,7 +90,7 @@ afterEach(async () => {
 });
 
 describe("the Slack adapter's sendFile", () => {
-  it("opens the direct message, then uploads the file there with its caption", async () => {
+  it("opens the direct message, then uploads the file there with its caption in Slack markup", async () => {
     const result = await adapter.sendFile!("U1", CAPTIONED);
 
     expect(result).toEqual({ ok: true });
@@ -97,7 +100,7 @@ describe("the Slack adapter's sendFile", () => {
         channel_id: "D0DIRECT",
         file: CAPTIONED.bytes,
         filename: "offerta.pdf",
-        initial_comment: "Ecco l'offerta.",
+        initial_comment: "Ecco *l'offerta*.",
       },
     ]);
   });
@@ -141,5 +144,29 @@ describe("the Slack adapter's sendFile", () => {
 
     expect(result.ok).toBe(false);
     expect(linkInstead(result)).toBe(false);
+  });
+});
+
+describe("the Slack adapter's incoming messages", () => {
+  it("hands the dispatcher what the person sees, not Slack's markup", async () => {
+    const dispatcher = { handleMessage: vi.fn(async () => {}) };
+    const inbound = createSlackAdapter(AGENT, dispatcher as unknown as Dispatcher);
+    await inbound.start();
+    try {
+      await sdk.messageHandler!({
+        message: {
+          channel_type: "im",
+          user: "U1",
+          text: "write to <http://ada.rossi.mc|ada.rossi.mc><mailto:p@example.com|p@example.com> today",
+        },
+      });
+      expect(dispatcher.handleMessage).toHaveBeenCalledWith(
+        "agent-1",
+        "U1",
+        "write to ada.rossi.mcp@example.com today",
+      );
+    } finally {
+      await inbound.stop();
+    }
   });
 });

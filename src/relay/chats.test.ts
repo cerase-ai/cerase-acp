@@ -236,10 +236,39 @@ describe("the Telegram adapter on the Cerase app", () => {
     expect(adapter.ready!()).toBe(false);
   });
 
-  it("sends an answer on the person's route", async () => {
+  it("sends an answer on the person's route as HTML", async () => {
     const { adapter } = await started();
-    expect(await adapter.makeSendTarget(TOPIC)("answer")).toEqual({ ok: true });
-    expect(ops).toEqual([{ route: TOPIC, kind: "send", args: { text: "answer" } }]);
+    expect(await adapter.makeSendTarget(TOPIC)("the note was **not** created")).toEqual({ ok: true });
+    expect(ops).toEqual([
+      { route: TOPIC, kind: "send", args: { text: "the note was <b>not</b> created", html: true } },
+    ]);
+  });
+
+  it.each(["invalid", "refused"])(
+    "sends the original chunk as plain text when the relay refuses the markup with %s",
+    async (code) => {
+      const { adapter } = await started();
+      answers = [new RelayOpError(code)];
+      expect(await adapter.makeSendTarget(TOPIC)("**done**")).toEqual({ ok: true });
+      expect(ops).toEqual([
+        { route: TOPIC, kind: "send", args: { text: "<b>done</b>", html: true } },
+        { route: TOPIC, kind: "send", args: { text: "**done**" } },
+      ]);
+    },
+  );
+
+  it("does not send again on an error that does not prove the first was refused", async () => {
+    const { adapter } = await started();
+    answers = [new RelayOpError("blocked")];
+    expect(await adapter.makeSendTarget(TOPIC)("**done**")).toMatchObject({ ok: false });
+    expect(ops).toEqual([{ route: TOPIC, kind: "send", args: { text: "<b>done</b>", html: true } }]);
+  });
+
+  it("sends the original chunk as plain text when the visible text would be over 4,096 characters", async () => {
+    const { adapter } = await started();
+    const chunk = "x".repeat(4097);
+    expect(await adapter.makeSendTarget(TOPIC)(chunk)).toEqual({ ok: true });
+    expect(ops).toEqual([{ route: TOPIC, kind: "send", args: { text: chunk } }]);
   });
 
   it("returns a failure instead of throwing, and tries again once Telegram's wait is over", async () => {

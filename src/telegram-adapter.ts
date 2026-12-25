@@ -44,6 +44,7 @@ import {
   telegramNoticeMessages,
 } from "./platform-notice.js";
 import { messageStatusLine } from "./status-line.js";
+import { TELEGRAM_MESSAGE_MAX_CHARS, telegramVisibleText, toTelegramHtml } from "./telegram-format.js";
 import { detectLanguage } from "./turn-meta.js";
 import { startTypingKeepalive } from "./typing-keepalive.js";
 
@@ -71,6 +72,21 @@ export function isButtonRefusal(err: unknown): boolean {
   return (
     response?.error_code === 400 && typeof response.description === "string" && /button|url/i.test(response.description)
   );
+}
+
+/**
+ * Telegram's refusal of a message's markup: a 400 whose description says it
+ * cannot parse the entities. Any other refusal is the send failing.
+ */
+export function isMarkupRefusal(err: unknown): boolean {
+  const e = err as {
+    error_code?: unknown;
+    description?: unknown;
+    response?: { error_code?: unknown; description?: unknown };
+  } | null;
+  const code = e?.response?.error_code ?? e?.error_code;
+  const description = e?.response?.description ?? e?.description;
+  return code === 400 && typeof description === "string" && /can['’]t parse entities/i.test(description);
 }
 
 export function createTelegramAdapter(agent: AgentConfig, dispatcher: Dispatcher): ChatAdapter {
@@ -331,11 +347,20 @@ export function createTelegramAdapter(agent: AgentConfig, dispatcher: Dispatcher
           if (!bot) {
             throw new Error(`telegram adapter for agent "${agent.id}" not started — refusing to sendMessage`);
           }
-          // telegraf's Telegram API client lives at bot.telegram. The
-          // sendMessage method takes a chat_id (string for our purposes)
-          // and the text. No parse_mode, so Telegram shows the text as
-          // written, Markdown marks included.
-          await bot.telegram.sendMessage(userId, chunk);
+          const html = toTelegramHtml(chunk);
+          if (telegramVisibleText(html).length > TELEGRAM_MESSAGE_MAX_CHARS) {
+            await bot.telegram.sendMessage(userId, chunk);
+            return { ok: true };
+          }
+          try {
+            await bot.telegram.sendMessage(userId, html, {
+              parse_mode: "HTML",
+              link_preview_options: { is_disabled: true },
+            });
+          } catch (err) {
+            if (!isMarkupRefusal(err)) throw err;
+            await bot.telegram.sendMessage(userId, chunk);
+          }
           return { ok: true };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };

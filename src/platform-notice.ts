@@ -18,6 +18,7 @@
 // platform-notices.ts and are not these.
 
 import { isTrustedServiceUrl } from "./teams-connector.js";
+import { escapeTelegramHtml } from "./telegram-format.js";
 
 /** The name a notice is signed with, on every channel. */
 export const PLATFORM_SENDER = "Cerase";
@@ -312,8 +313,8 @@ const SLACK_SECTION_MAX = 3000;
 
 /**
  * The notice as Slack blocks: the platform's name, the title as a header, the
- * body in plain-text sections, so nothing in it is read as markup, and the
- * link as a button. The message's text is the notice spelled out, address
+ * body in rich-text sections, which keep line breaks and read no markup, and
+ * the link as a button. The message's text is the notice spelled out, address
  * included, which is what Slack shows in a notification.
  */
 export function slackNoticeMessage(notice: PlatformNotice, closed?: string): SlackNoticeMessage {
@@ -325,7 +326,10 @@ export function slackNoticeMessage(notice: PlatformNotice, closed?: string): Sla
   ];
   if (body !== "") {
     for (const piece of splitAtLines(body, SLACK_SECTION_MAX).slice(0, 46)) {
-      blocks.push({ type: "section", text: { type: "plain_text", text: piece, emoji: false } });
+      blocks.push({
+        type: "rich_text",
+        elements: [{ type: "rich_text_section", elements: [{ type: "text", text: piece }] }],
+      });
     }
   }
   // Closed, the button reads how the notice ended and still opens the page,
@@ -403,10 +407,6 @@ export interface TelegramNoticeMessage {
 // Telegram's limit is 4,096 characters of text after the markup is read; the
 // heading and the tags around the quote are kept out of the share.
 const TELEGRAM_QUOTE_MAX = 3800;
-
-function escapeTelegramHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
 
 /**
  * The notice as Telegram messages: a bold heading naming the platform, the

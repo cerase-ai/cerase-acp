@@ -13,12 +13,22 @@ import { createTelegramAdapter } from "./telegram-adapter.js";
 const sdk = vi.hoisted(() => ({
   documents: [] as Array<{ userId: string; document: unknown; extra: unknown }>,
   sendDocumentFail: undefined as unknown,
+  messages: [] as Array<{ userId: string; text: string; extra: unknown }>,
+  sendMessageFail: undefined as unknown,
 }));
 
 vi.mock("telegraf", () => {
   class Telegraf {
     telegram = {
-      sendMessage: async () => ({}),
+      sendMessage: async (userId: string, text: string, extra?: unknown) => {
+        sdk.messages.push({ userId, text, extra });
+        if (sdk.sendMessageFail) {
+          const err = sdk.sendMessageFail;
+          sdk.sendMessageFail = undefined;
+          throw err;
+        }
+        return { message_id: 1 };
+      },
       sendChatAction: async () => true,
       sendDocument: async (userId: string, document: unknown, extra?: unknown) => {
         if (sdk.sendDocumentFail) throw sdk.sendDocumentFail;
@@ -50,7 +60,7 @@ const AGENT: AgentConfig = {
 const CAPTIONED: OutgoingFile = {
   name: "offerta.pdf",
   bytes: Buffer.from("%PDF-1.4 not a real pdf"),
-  caption: "Ecco l'offerta.",
+  caption: "Ecco **l'offerta**.",
 };
 
 const BARE: OutgoingFile = { name: "offerta.pdf", bytes: Buffer.from("%PDF-1.4 not a real pdf") };
@@ -63,6 +73,8 @@ let adapter: ChatAdapter;
 beforeEach(async () => {
   sdk.documents.length = 0;
   sdk.sendDocumentFail = undefined;
+  sdk.messages.length = 0;
+  sdk.sendMessageFail = undefined;
   adapter = createTelegramAdapter(AGENT, {} as unknown as Dispatcher);
   await adapter.start();
   expect(adapter.sendFile).toBeTypeOf("function");
@@ -73,7 +85,7 @@ afterEach(async () => {
 });
 
 describe("the Telegram adapter's sendFile", () => {
-  it("sends the file as a document with the caption on it", async () => {
+  it("sends the file as a document with the caption plain on it", async () => {
     const result = await adapter.sendFile!("42", CAPTIONED);
 
     expect(result).toEqual({ ok: true });
@@ -81,7 +93,7 @@ describe("the Telegram adapter's sendFile", () => {
       {
         userId: "42",
         document: { source: CAPTIONED.bytes, filename: "offerta.pdf" },
-        extra: { caption: "Ecco l'offerta." },
+        extra: { caption: "Ecco **l'offerta**." },
       },
     ]);
   });
@@ -127,5 +139,58 @@ describe("the Telegram adapter's sendFile", () => {
 
     expect(result.ok).toBe(false);
     expect(linkInstead(result)).toBe(false);
+  });
+});
+
+describe("the Telegram adapter's makeSendTarget", () => {
+  it("sends the answer as HTML with previews off", async () => {
+    const result = await adapter.makeSendTarget!("42")("the note was **not** created");
+
+    expect(result).toEqual({ ok: true });
+    expect(sdk.messages).toEqual([
+      {
+        userId: "42",
+        text: "the note was <b>not</b> created",
+        extra: { parse_mode: "HTML", link_preview_options: { is_disabled: true } },
+      },
+    ]);
+  });
+
+  it("sends the original chunk as plain text when Telegram refuses the markup", async () => {
+    sdk.sendMessageFail = Object.assign(new Error("400: Bad Request: can't parse entities"), {
+      response: { error_code: 400, description: "Bad Request: can't parse entities: unexpected tag" },
+    });
+
+    const result = await adapter.makeSendTarget!("42")("**done**");
+
+    expect(result).toEqual({ ok: true });
+    expect(sdk.messages).toEqual([
+      {
+        userId: "42",
+        text: "<b>done</b>",
+        extra: { parse_mode: "HTML", link_preview_options: { is_disabled: true } },
+      },
+      { userId: "42", text: "**done**", extra: undefined },
+    ]);
+  });
+
+  it("does not send again on an error that is not a markup refusal", async () => {
+    sdk.sendMessageFail = Object.assign(new Error("403: Forbidden: bot was blocked by the user"), {
+      response: { error_code: 403, description: "Forbidden: bot was blocked by the user" },
+    });
+
+    const result = await adapter.makeSendTarget!("42")("**done**");
+
+    expect(result.ok).toBe(false);
+    expect(sdk.messages).toHaveLength(1);
+  });
+
+  it("sends the original chunk as plain text when the visible text would be over 4,096 characters", async () => {
+    const chunk = "x".repeat(4097);
+
+    const result = await adapter.makeSendTarget!("42")(chunk);
+
+    expect(result).toEqual({ ok: true });
+    expect(sdk.messages).toEqual([{ userId: "42", text: chunk, extra: undefined }]);
   });
 });

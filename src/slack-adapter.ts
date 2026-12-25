@@ -34,6 +34,7 @@ import { buildOversizeNotice, ingestInboundAttachments, prependUploadMarker } fr
 import { makeLogger } from "./logger.js";
 import { SLACK_NOTICE_ACTION_ID } from "./platform-notice.js";
 import { slackChat } from "./slack-chat.js";
+import { readSlackText } from "./slack-text.js";
 import { detectLanguage } from "./turn-meta.js";
 
 const logger = makeLogger("cerase-acp.slack");
@@ -73,7 +74,7 @@ export function createSlackAdapter(agent: AgentConfig, dispatcher: Dispatcher): 
           // still drop edited/deleted/bot-reply subtypes.
           if (m.subtype && m.subtype !== "file_share") return;
           const userId = typeof m.user === "string" ? m.user : undefined;
-          const text = typeof m.text === "string" ? m.text : "";
+          const text = typeof m.text === "string" ? readSlackText(m.text) : "";
           const slackFiles = extractSlackFiles(m);
           if (!userId || (!text && slackFiles.length === 0)) return;
 
