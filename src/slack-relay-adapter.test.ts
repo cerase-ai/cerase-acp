@@ -174,6 +174,8 @@ describe("an assistant on the Cerase app of Slack", () => {
         args: {
           channel: "G-a1",
           markdown_text: "**done**",
+          unfurl_links: "false",
+          unfurl_media: "false",
           username: "Name of a1",
           icon_url: "https://box.example.org/portraits/a1.png",
         },
@@ -181,7 +183,13 @@ describe("an assistant on the Cerase app of Slack", () => {
       {
         method: "chat.postMessage",
         token: `Bearer ${token}`,
-        args: { channel: "G-a2", markdown_text: "**done**", username: "Name of a2" },
+        args: {
+          channel: "G-a2",
+          markdown_text: "**done**",
+          unfurl_links: "false",
+          unfurl_media: "false",
+          username: "Name of a2",
+        },
       },
     ]);
     for (const call of sent("chat.postMessage")) expect(call.args).not.toHaveProperty("text");

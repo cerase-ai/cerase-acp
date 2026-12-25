@@ -52,7 +52,15 @@ export function slackChat(o: {
       return async (chunk: string): Promise<DeliveryResult> => {
         try {
           // Slack reads Markdown in markdown_text and refuses it beside text.
-          await o.client().chat.postMessage({ channel: o.postTo(userId), markdown_text: chunk, ...o.author });
+          // No unfurl: a link in an answer often opens something only its person
+          // may see, and Slack's card would show the sign-in page it was given.
+          await o.client().chat.postMessage({
+            channel: o.postTo(userId),
+            markdown_text: chunk,
+            unfurl_links: false,
+            unfurl_media: false,
+            ...o.author,
+          });
           return { ok: true };
         } catch (err) {
           return failed(err);
