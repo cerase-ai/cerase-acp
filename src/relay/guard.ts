@@ -30,6 +30,7 @@ const FORBIDDEN_KEYS = new Set([
   "channel",
   "message_id",
   "file_id",
+  "webhook",
 ]);
 
 function hasForbiddenKey(value: unknown, seen: Set<object>): boolean {

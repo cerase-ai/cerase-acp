@@ -562,8 +562,8 @@ export class RouteStore implements KeyDirectory, RouteTable {
   }
 
   /**
-   * Bind the workspace a link was answered with and give what it granted, or null when the link is not about a
-   * workspace. The link stays until it is dropped or expires, so a machine that missed the answer asks again.
+   * Bind the workspace a link was answered with and give what it granted, or null when the link has no grant. A
+   * person's grant has no workspace and is only returned. The link stays until it is dropped or expires.
    */
   async finishWorkspace(machine: string, link: string): Promise<Record<string, string> | null> {
     const result = await this.query<{ channel: string; grant_seal: string | null }>(
@@ -575,7 +575,9 @@ export class RouteStore implements KeyDirectory, RouteTable {
     const opened = this.vault.unseal(row.grant_seal, ["link_codes", link, "grant"]);
     if (opened === null) throw new StoreError("invalid_link");
     const grant = JSON.parse(opened) as Record<string, string>;
-    await this.bindWorkspace({ channel: row.channel, workspace: grant.workspace!, machine });
+    if (typeof grant.workspace === "string" && grant.workspace.length > 0) {
+      await this.bindWorkspace({ channel: row.channel, workspace: grant.workspace, machine });
+    }
     return grant;
   }
 
@@ -585,6 +587,20 @@ export class RouteStore implements KeyDirectory, RouteTable {
       [channel, this.vault.lookup([workspace])],
     );
     return result.rows[0]?.machine ?? null;
+  }
+
+  /** The workspaces of one channel this machine holds, unsealed for calls that must ask the vendor about them. */
+  async workspacesOf(machine: string, channel: string): Promise<string[]> {
+    const result = await this.query<{ lookup: string; seal: string }>(
+      "SELECT lookup, seal FROM workspaces WHERE channel = $1 AND machine = $2",
+      [channel, machine],
+    );
+    const workspaces: string[] = [];
+    for (const row of result.rows) {
+      const workspace = this.vault.unseal(row.seal, ["workspaces", row.lookup]);
+      if (workspace !== null) workspaces.push(workspace);
+    }
+    return workspaces;
   }
 
   /** Free a workspace this machine holds, and remove the routes in it. */

@@ -3,9 +3,12 @@
 // resumes, checks heartbeats, keeps several sessions at once and replays what
 // a resumed session missed.
 
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
+
+export type DiscordFailure = number | "network" | { status: number; retry_after?: number };
 
 export interface DiscordStartLimit {
   total: number;
@@ -84,9 +87,16 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     max_concurrency: 1,
     ...options.startLimit,
   };
-  const botFailures: Array<number | "network"> = [];
-  const applicationFailures: Array<number | "network"> = [];
-  const tokenFailures: Array<number | "network"> = [];
+  const botFailures: DiscordFailure[] = [];
+  const applicationFailures: DiscordFailure[] = [];
+  const tokenFailures: DiscordFailure[] = [];
+  const revokeFailures: DiscordFailure[] = [];
+  const userFailures: DiscordFailure[] = [];
+  const memberFailures: DiscordFailure[] = [];
+  const createChannelFailures: DiscordFailure[] = [];
+  const createWebhookFailures: DiscordFailure[] = [];
+  const deleteChannelFailures: DiscordFailure[] = [];
+  const leaveGuildFailures: DiscordFailure[] = [];
   const applicationRequests: Array<{ url: string; authorization: string | undefined }> = [];
   const tokenRequests: Array<{
     url: string;
@@ -98,6 +108,46 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
   const sessions = new Map<string, Session>();
   const closeCodes: number[] = [];
   const botRequests: Array<{ url: string; authorization: string | undefined }> = [];
+  const revokeRequests: Array<{
+    url: string;
+    authorization: string | undefined;
+    contentType: string | undefined;
+    body: string;
+  }> = [];
+  const userRequests: Array<{ url: string; authorization: string | undefined }> = [];
+  const memberRequests: Array<{ guild: string; user: string; authorization: string | undefined }> = [];
+  const channelRequests: Array<{
+    guild: string;
+    body: Record<string, unknown>;
+    authorization: string | undefined;
+  }> = [];
+  const webhookRequests: Array<{
+    channel: string;
+    body: Record<string, unknown>;
+    authorization: string | undefined;
+  }> = [];
+  const deleteChannelRequests: Array<{ channel: string; authorization: string | undefined }> = [];
+  const leaveRequests: Array<{ guild: string; authorization: string | undefined }> = [];
+  const accessTokens: string[] = [];
+  const leftGuilds: string[] = [];
+  const grants = new Map<
+    string,
+    {
+      scope: string;
+      guild?: { id: string; name: string };
+      user?: { id: string; username: string; global_name: string | null };
+      accessToken: string;
+    }
+  >();
+  const userTokens = new Map<string, { id: string; username: string; global_name: string | null }>();
+  const revokedTokens = new Set<string>();
+  const guilds = new Map<string, { id: string; name: string }>();
+  const members = new Map<string, Set<string>>();
+  const channels = new Map<
+    string,
+    { id: string; name: string; guild: string; type: number; permission_overwrites: unknown[] }
+  >();
+  const webhooks = new Map<string, { id: string; token: string; name: string; channel: string }>();
   const identifyPayloads: Array<Record<string, unknown>> = [];
   const heartbeats: Array<{ d: unknown }> = [];
   let identifies = 0;
@@ -109,6 +159,9 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
   let helloEnabled = true;
   let failResumeCount = 0;
   let sessionCounter = 0;
+  let grantCounter = 0;
+  let channelCounter = 0;
+  let webhookCounter = 0;
   let port = 0;
   let closed = false;
 
@@ -189,6 +242,69 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     return Buffer.concat(chunks).toString("utf8");
   }
 
+  function sendFailure(
+    failure: DiscordFailure | undefined,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): boolean {
+    if (failure === undefined) return false;
+    if (failure === "network") {
+      request.socket.destroy();
+      return true;
+    }
+    const status = typeof failure === "number" ? failure : failure.status;
+    const retry = typeof failure === "object" ? failure.retry_after : undefined;
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify({ message: "error", ...(retry === undefined ? {} : { retry_after: retry }) }));
+    return true;
+  }
+
+  function addGuild(guild: { id: string; name: string }): void {
+    guilds.set(guild.id, { ...guild });
+  }
+
+  function addMember(guildId: string, userId: string): void {
+    if (!guilds.has(guildId)) addGuild({ id: guildId, name: guildId });
+    const set = members.get(guildId) ?? new Set<string>();
+    set.add(userId);
+    members.set(guildId, set);
+  }
+
+  function agreeGuild(
+    guild: { id: string; name: string } | null,
+    over: { scope?: string; access_token?: string } = {},
+  ): string {
+    const code = randomBytes(8).toString("hex");
+    grantCounter += 1;
+    const accessToken = over.access_token ?? `server-access-token-${grantCounter}`;
+    grants.set(code, {
+      scope: over.scope ?? "bot identify",
+      ...(guild === null ? {} : { guild: { ...guild } }),
+      accessToken,
+    });
+    if (guild !== null) addGuild(guild);
+    accessTokens.push(accessToken);
+    return code;
+  }
+
+  function agreePerson(
+    user: { id: string; username: string; global_name?: string | null } = {
+      id: "200000000000000001",
+      username: "ada_prova",
+      global_name: "Ada Prova",
+    },
+    over: { scope?: string; access_token?: string } = {},
+  ): string {
+    const code = randomBytes(8).toString("hex");
+    grantCounter += 1;
+    const accessToken = over.access_token ?? `user-access-token-${grantCounter}`;
+    const actual = { id: user.id, username: user.username, global_name: user.global_name ?? null };
+    grants.set(code, { scope: over.scope ?? "identify", user: actual, accessToken });
+    userTokens.set(accessToken, actual);
+    accessTokens.push(accessToken);
+    return code;
+  }
+
   async function handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     if (request.method === "GET" && pathname.endsWith("/gateway/bot")) {
@@ -197,16 +313,7 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
         url: request.url ?? "",
         authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
       });
-      const failure = botFailures.shift();
-      if (failure === "network") {
-        request.socket.destroy();
-        return;
-      }
-      if (typeof failure === "number") {
-        response.writeHead(failure, { "content-type": "application/json" });
-        response.end(JSON.stringify({ message: "error" }));
-        return;
-      }
+      if (sendFailure(botFailures.shift(), request, response)) return;
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ url: url(), shards: 1, session_start_limit: startLimit }));
       return;
@@ -216,16 +323,7 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
         url: request.url ?? "",
         authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
       });
-      const failure = applicationFailures.shift();
-      if (failure === "network") {
-        request.socket.destroy();
-        return;
-      }
-      if (typeof failure === "number") {
-        response.writeHead(failure, { "content-type": "application/json" });
-        response.end(JSON.stringify({ message: "error" }));
-        return;
-      }
+      if (sendFailure(applicationFailures.shift(), request, response)) return;
       if (request.headers.authorization !== `Bot ${token}`) {
         response.writeHead(401, { "content-type": "application/json" });
         response.end(JSON.stringify({ message: "401: Unauthorized" }));
@@ -242,6 +340,27 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
       );
       return;
     }
+    if (request.method === "POST" && pathname.endsWith("/oauth2/token/revoke")) {
+      const body = await readBody(request);
+      revokeRequests.push({
+        url: request.url ?? "",
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+        contentType: typeof request.headers["content-type"] === "string" ? request.headers["content-type"] : undefined,
+        body,
+      });
+      if (sendFailure(revokeFailures.shift(), request, response)) return;
+      const basic = Buffer.from(`${clientId}:${clientSecret}`, "utf8").toString("base64");
+      if (request.headers.authorization !== `Basic ${basic}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "invalid_client" }));
+        return;
+      }
+      const tokenToRevoke = new URLSearchParams(body).get("token");
+      if (tokenToRevoke) revokedTokens.add(tokenToRevoke);
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({}));
+      return;
+    }
     if (request.method === "POST" && pathname.endsWith("/oauth2/token")) {
       const body = await readBody(request);
       tokenRequests.push({
@@ -250,16 +369,7 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
         contentType: typeof request.headers["content-type"] === "string" ? request.headers["content-type"] : undefined,
         body,
       });
-      const failure = tokenFailures.shift();
-      if (failure === "network") {
-        request.socket.destroy();
-        return;
-      }
-      if (typeof failure === "number") {
-        response.writeHead(failure, { "content-type": "application/json" });
-        response.end(JSON.stringify({ error: "error" }));
-        return;
-      }
+      if (sendFailure(tokenFailures.shift(), request, response)) return;
       const basic = Buffer.from(`${clientId}:${clientSecret}`, "utf8").toString("base64");
       if (request.headers.authorization !== `Basic ${basic}`) {
         response.writeHead(401, { "content-type": "application/json" });
@@ -267,6 +377,27 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
         return;
       }
       const form = new URLSearchParams(body);
+      if (form.get("grant_type") === "authorization_code") {
+        const redirectUri = form.get("redirect_uri") ?? "";
+        const grant = redirectUri.length > 0 ? grants.get(form.get("code") ?? "") : undefined;
+        if (!grant) {
+          response.writeHead(400, { "content-type": "application/json" });
+          response.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        grants.delete(form.get("code") ?? "");
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            access_token: grant.accessToken,
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: grant.scope,
+            ...(grant.guild === undefined ? {} : { guild: grant.guild }),
+          }),
+        );
+        return;
+      }
       if (form.get("grant_type") !== "client_credentials" || form.get("scope") !== "identify") {
         response.writeHead(400, { "content-type": "application/json" });
         response.end(JSON.stringify({ error: "invalid_request" }));
@@ -281,6 +412,168 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
           scope: "identify",
         }),
       );
+      return;
+    }
+    if (request.method === "GET" && pathname.endsWith("/users/@me")) {
+      userRequests.push({
+        url: request.url ?? "",
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(userFailures.shift(), request, response)) return;
+      const authorization = typeof request.headers.authorization === "string" ? request.headers.authorization : "";
+      const accessToken = authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
+      const user = accessToken.length > 0 && !revokedTokens.has(accessToken) ? userTokens.get(accessToken) : undefined;
+      if (!user) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: user.id, username: user.username, global_name: user.global_name }));
+      return;
+    }
+    const leaveMatch = /\/users\/@me\/guilds\/([^/]+)$/.exec(pathname);
+    if (request.method === "DELETE" && leaveMatch) {
+      const guild = decodeURIComponent(leaveMatch[1]!);
+      leaveRequests.push({
+        guild,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(leaveGuildFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      guilds.delete(guild);
+      leftGuilds.push(guild);
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    const memberMatch = /\/guilds\/([^/]+)\/members\/([^/]+)$/.exec(pathname);
+    if (request.method === "GET" && memberMatch) {
+      const guild = decodeURIComponent(memberMatch[1]!);
+      const user = decodeURIComponent(memberMatch[2]!);
+      memberRequests.push({
+        guild,
+        user,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(memberFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      const found = members.get(guild)?.has(user) ?? false;
+      if (!found) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Member" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ user: { id: user }, roles: [] }));
+      return;
+    }
+    const channelsMatch = /\/guilds\/([^/]+)\/channels$/.exec(pathname);
+    if (request.method === "POST" && channelsMatch) {
+      const guild = decodeURIComponent(channelsMatch[1]!);
+      const raw = await readBody(request);
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (isRecord(parsed)) body = parsed;
+      } catch {
+        body = {};
+      }
+      channelRequests.push({
+        guild,
+        body,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(createChannelFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      if (!guilds.has(guild)) addGuild({ id: guild, name: guild });
+      channelCounter += 1;
+      const id = String(900000000000000000n + BigInt(channelCounter));
+      const name = typeof body.name === "string" ? body.name : "";
+      const type = typeof body.type === "number" ? body.type : 0;
+      const permission_overwrites = Array.isArray(body.permission_overwrites) ? body.permission_overwrites : [];
+      channels.set(id, { id, name, guild, type, permission_overwrites });
+      response.writeHead(201, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id, name, type, guild_id: guild, permission_overwrites }));
+      return;
+    }
+    const webhooksMatch = /\/channels\/([^/]+)\/webhooks$/.exec(pathname);
+    if (request.method === "POST" && webhooksMatch) {
+      const channel = decodeURIComponent(webhooksMatch[1]!);
+      const raw = await readBody(request);
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (isRecord(parsed)) body = parsed;
+      } catch {
+        body = {};
+      }
+      webhookRequests.push({
+        channel,
+        body,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(createWebhookFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      if (!channels.has(channel)) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Channel" }));
+        return;
+      }
+      const name = typeof body.name === "string" ? body.name : "";
+      if (/discord|clyde/i.test(name)) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Invalid Webhook Name" }));
+        return;
+      }
+      webhookCounter += 1;
+      const id = String(910000000000000000n + BigInt(webhookCounter));
+      const webhookToken = `webhook-token-${webhookCounter}`;
+      webhooks.set(id, { id, token: webhookToken, name, channel });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id, token: webhookToken, name, channel_id: channel }));
+      return;
+    }
+    const deleteChannelMatch = /\/channels\/([^/]+)$/.exec(pathname);
+    if (request.method === "DELETE" && deleteChannelMatch) {
+      const channel = decodeURIComponent(deleteChannelMatch[1]!);
+      deleteChannelRequests.push({
+        channel,
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      if (sendFailure(deleteChannelFailures.shift(), request, response)) return;
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      if (!channels.has(channel)) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "Unknown Channel" }));
+        return;
+      }
+      channels.delete(channel);
+      for (const [id, webhook] of webhooks) {
+        if (webhook.channel === channel) webhooks.delete(id);
+      }
+      response.writeHead(204);
+      response.end();
       return;
     }
     response.writeHead(404);
@@ -327,8 +620,36 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     startLimit = { ...startLimit, ...limit };
   }
 
-  function failNextBot(status: number | "network"): void {
-    botFailures.push(status);
+  function failNextBot(failure: DiscordFailure): void {
+    botFailures.push(failure);
+  }
+
+  function failNextRevoke(failure: DiscordFailure): void {
+    revokeFailures.push(failure);
+  }
+
+  function failNextUser(failure: DiscordFailure): void {
+    userFailures.push(failure);
+  }
+
+  function failNextMember(failure: DiscordFailure): void {
+    memberFailures.push(failure);
+  }
+
+  function failNextCreateChannel(failure: DiscordFailure): void {
+    createChannelFailures.push(failure);
+  }
+
+  function failNextCreateWebhook(failure: DiscordFailure): void {
+    createWebhookFailures.push(failure);
+  }
+
+  function failNextDeleteChannel(failure: DiscordFailure): void {
+    deleteChannelFailures.push(failure);
+  }
+
+  function failNextLeaveGuild(failure: DiscordFailure): void {
+    leaveGuildFailures.push(failure);
   }
 
   function failResumes(count: number): void {
@@ -421,14 +742,43 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     setApplication(next: Partial<DiscordApplication>): void {
       application = { ...application, ...next };
     },
-    failNextApplication(status: number | "network"): void {
-      applicationFailures.push(status);
+    failNextApplication(failure: DiscordFailure): void {
+      applicationFailures.push(failure);
     },
-    failNextToken(status: number | "network"): void {
-      tokenFailures.push(status);
+    failNextToken(failure: DiscordFailure): void {
+      tokenFailures.push(failure);
     },
     applicationRequests,
     tokenRequests,
+    revokeRequests,
+    userRequests,
+    memberRequests,
+    channelRequests,
+    webhookRequests,
+    deleteChannelRequests,
+    leaveRequests,
+    accessTokens,
+    leftGuilds,
+    guilds,
+    members,
+    channels,
+    webhooks,
+    agreeGuild,
+    agreeServer: agreeGuild,
+    agreedGuild: agreeGuild,
+    agreed: agreeGuild,
+    agreePerson,
+    agreedPerson: agreePerson,
+    addGuild,
+    addMember,
+    join: addMember,
+    failNextRevoke,
+    failNextUser,
+    failNextMember,
+    failNextCreateChannel,
+    failNextCreateWebhook,
+    failNextDeleteChannel,
+    failNextLeaveGuild,
     get apiBase() {
       return `http://127.0.0.1:${port}`;
     },

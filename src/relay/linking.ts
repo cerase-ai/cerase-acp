@@ -4,6 +4,15 @@
 // because the console shows whose account answered.
 
 import type { Logger } from "pino";
+import {
+  DISCORD_API,
+  type DiscordApp,
+  discordCreateChannel,
+  discordCreateWebhook,
+  discordDeleteChannel,
+  discordLeaveGuild,
+  discordMember,
+} from "./discord-install.js";
 import { VendorError } from "./server.js";
 import { type Address, StoreError } from "./store.js";
 
@@ -82,12 +91,22 @@ function reference(value: unknown): string {
   return value;
 }
 
-/** The machine's side: every `link.*`, `route.*` and `workspace.*` operation, which names no route to act on. */
+function channelName(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0) throw new VendorError("invalid");
+  return value.toLowerCase().replaceAll(" ", "-").slice(0, 100);
+}
+
+/** The machine's side: every `link.*`, `channel.*`, `route.*` and `workspace.*` operation, which names no route to act on. */
 export function linkOperations(o: {
   store: LinkStore;
   bot: () => string | null;
   /** The address of the page that links a Slack workspace, or null while the relay has no Slack app. */
   slackPage?: () => string | null;
+  /** The address of the page that links a Discord server or account, or null while the relay has no Discord app. */
+  discordPage?: () => string | null;
+  discord?: () => DiscordApp | null;
+  discordBaseUrl?: string;
+  log?: Logger;
 }): (request: { machine: string; kind: string; args: Record<string, unknown> }) => Promise<unknown> {
   return async ({ machine, kind, args }) => {
     try {
@@ -100,6 +119,19 @@ export function linkOperations(o: {
             if (page === null) throw new VendorError("not_configured");
             const started = await o.store.startLink({ machine, person, channel: "slack", language });
             return { link: started.link, url: `${page}?code=${started.code}`, expires_at: started.expiresAt };
+          }
+          if (args.channel === "discord") {
+            const subject = args.subject;
+            if (subject !== "server" && subject !== "person") throw new VendorError("invalid");
+            const page = o.discordPage?.() ?? null;
+            if (page === null) throw new VendorError("not_configured");
+            const channel = subject === "server" ? "discord" : "discord-person";
+            const started = await o.store.startLink({ machine, person, channel, language });
+            return {
+              link: started.link,
+              url: `${page}?code=${started.code}&subject=${subject}`,
+              expires_at: started.expiresAt,
+            };
           }
           if (args.channel !== "telegram") throw new VendorError("invalid");
           const bot = o.bot();
@@ -120,6 +152,57 @@ export function linkOperations(o: {
         case "link.drop":
           await o.store.dropLink(machine, reference(args.link));
           return {};
+        case "channel.open": {
+          if (args.channel !== "discord") throw new VendorError("invalid");
+          const workspace = reference(args.workspace);
+          const user = reference(args.user);
+          const name = channelName(args.name);
+          const person = reference(args.person);
+          const assistant = reference(args.assistant);
+          const language = reference(args.language);
+          if ((await o.store.workspaceMachine("discord", workspace)) !== machine) {
+            throw new VendorError("route_refused");
+          }
+          const app = o.discord?.() ?? null;
+          if (app === null) throw new VendorError("not_configured");
+          const baseUrl = o.discordBaseUrl ?? DISCORD_API;
+          if (!(await discordMember(baseUrl, app.token, workspace, user))) {
+            throw new VendorError("not_a_member");
+          }
+          const chat = await discordCreateChannel({
+            baseUrl,
+            botToken: app.token,
+            guild: workspace,
+            name,
+            userId: user,
+            botId: app.clientId,
+          });
+          let webhook: { id: string; token: string };
+          try {
+            webhook = await discordCreateWebhook({
+              baseUrl,
+              botToken: app.token,
+              channel: chat,
+              name: "Cerase",
+            });
+          } catch (error) {
+            await discordDeleteChannel(baseUrl, app.token, chat).catch(() => {});
+            throw error;
+          }
+          try {
+            const added = await o.store.addRoute({
+              machine,
+              person,
+              assistant,
+              language,
+              address: { channel: "discord", workspace, chat, topic: "" },
+            });
+            return { route: added.route, chat, webhook };
+          } catch (error) {
+            await discordDeleteChannel(baseUrl, app.token, chat).catch(() => {});
+            throw error;
+          }
+        }
         case "route.add": {
           // A channel the box made in its own workspace: on Slack the box holds the token that makes channels.
           if (args.channel !== "slack") throw new VendorError("invalid");
@@ -137,10 +220,27 @@ export function linkOperations(o: {
         case "route.drop":
           await o.store.removeRoute(machine, reference(args.route));
           return {};
-        case "workspace.leave":
-          if (args.channel !== "slack") throw new VendorError("invalid");
-          await o.store.leaveWorkspace(machine, "slack", reference(args.workspace));
+        case "workspace.leave": {
+          if (args.channel !== "slack" && args.channel !== "discord") throw new VendorError("invalid");
+          const workspace = reference(args.workspace);
+          if (args.channel === "slack") {
+            await o.store.leaveWorkspace(machine, "slack", workspace);
+            return {};
+          }
+          await o.store.leaveWorkspace(machine, "discord", workspace);
+          const app = o.discord?.() ?? null;
+          if (app === null) {
+            o.log?.warn({ channel: "discord", code: "not_configured" }, "discord bot did not leave server");
+            return {};
+          }
+          try {
+            await discordLeaveGuild(o.discordBaseUrl ?? DISCORD_API, app.token, workspace);
+          } catch (error) {
+            const code = error instanceof VendorError ? error.code : "unknown";
+            o.log?.warn({ channel: "discord", code }, "discord bot did not leave server");
+          }
           return {};
+        }
         default:
           throw new VendorError("unknown_kind");
       }

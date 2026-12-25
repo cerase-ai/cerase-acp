@@ -6,14 +6,15 @@
 
 import { randomBytes } from "node:crypto";
 import type { Logger } from "pino";
+import { COOKIE_PATTERN, type Language, type Page, page } from "./link-page.js";
 import { VendorError } from "./server.js";
 import { StoreError } from "./store.js";
+
+export type { Page } from "./link-page.js";
 
 export const SLACK_API = "https://slack.com";
 export const SLACK_LINK_PATH = "/hooks/slack/link";
 const RETURN_PATH = "/hooks/slack/linked";
-const COOKIE = "__Host-cerase-link";
-const COOKIE_PATTERN = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`);
 const LINK_PATTERN = /^[A-Za-z0-9_-]{24}$/;
 const CALL_TIMEOUT_MS = 8_000;
 
@@ -97,12 +98,6 @@ export interface SlackInstallStore {
   workspaceMachine(channel: string, workspace: string): Promise<string | null>;
 }
 
-export interface Page {
-  status: number;
-  headers: Record<string, string>;
-  html: string;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -111,58 +106,8 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-type Language = keyof typeof TEXTS;
-
 function languageOf(value: string | undefined): Language {
   return value?.toLowerCase().startsWith("it") ? "it" : "en";
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function page(
-  status: number,
-  language: Language,
-  paragraphs: string[],
-  link?: { href: string; label: string },
-  cookie?: string,
-): Page {
-  const body = paragraphs.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join("\n");
-  const button = link ? `\n<p><a href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a></p>` : "";
-  return {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-      "Referrer-Policy": "no-referrer",
-      "X-Content-Type-Options": "nosniff",
-      ...(cookie ? { "Set-Cookie": `${COOKIE}=${cookie}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` } : {}),
-    },
-    html: `<!doctype html>
-<html lang="${language}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cerase</title>
-<style>
-body { font: 1.125rem/1.5 system-ui, sans-serif; max-width: 32rem; margin: 15vh auto; padding: 0 1.25rem; color: #1d1d1f; }
-a { display: inline-block; padding: 0.7rem 1.4rem; border-radius: 0.5rem; background: #1d1d1f; color: #fff; text-decoration: none; }
-</style>
-</head>
-<body>
-${body}${button}
-</body>
-</html>
-`,
-  };
 }
 
 /** Exchange Slack's code for what it granted, in Slack's own words when it refuses. */

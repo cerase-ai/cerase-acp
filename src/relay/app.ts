@@ -8,6 +8,7 @@ import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
 import { checkDiscordApp, discordInbound } from "./discord.js";
 import { discordGateway } from "./discord-gateway.js";
+import { DISCORD_LINK_PATH, type DiscordApp, discordInstall } from "./discord-install.js";
 import { fileTransfers } from "./files.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
 import { linkOperations, telegramLinking } from "./linking.js";
@@ -319,6 +320,12 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         ? { clientId: found.client_id, clientSecret: found.client_secret }
         : null;
     };
+    const discordApp = (): DiscordApp | null => {
+      const found = store.channel("discord");
+      return found?.token && found.client_id && found.client_secret
+        ? { clientId: found.client_id, clientSecret: found.client_secret, token: found.token }
+        : null;
+    };
     const currentRelay = new RelayServer({
       copy: settings.copy,
       directory: store,
@@ -332,6 +339,11 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
           bot: () => store.channel("telegram")?.bot ?? null,
           slackPage: () =>
             slackApp() === null || !settings.publicUrl ? null : `${settings.publicUrl}${SLACK_LINK_PATH}`,
+          discordPage: () =>
+            discordApp() === null || !settings.publicUrl ? null : `${settings.publicUrl}${DISCORD_LINK_PATH}`,
+          discord: discordApp,
+          discordBaseUrl: options.discordBaseUrl,
+          log,
         }),
       }),
       timings: options.timings,
@@ -401,6 +413,14 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       app: slackApp,
       publicUrl: settings.publicUrl ?? null,
       baseUrl: options.slackBaseUrl,
+      log,
+    });
+
+    const discordPages = discordInstall({
+      store,
+      app: discordApp,
+      publicUrl: settings.publicUrl ?? null,
+      baseUrl: options.discordBaseUrl,
       log,
     });
 
@@ -565,8 +585,11 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         return;
       }
       req.resume();
-      const page =
-        req.method === "GET" ? await slackPages.handle(pathname, url.searchParams, req.headers.cookie) : null;
+      let page = null;
+      if (req.method === "GET") {
+        page = await slackPages.handle(pathname, url.searchParams, req.headers.cookie);
+        if (page === null) page = await discordPages.handle(pathname, url.searchParams, req.headers.cookie);
+      }
       if (page === null) {
         sendEmpty(res, 404);
         return;
