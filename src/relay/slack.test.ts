@@ -284,15 +284,30 @@ describe("slack events", () => {
     ack("acked");
   });
 
-  it("stops asking once a box has been away for more than two minutes", async () => {
+  it("stops asking once a box has been away for more than ten minutes", async () => {
     expect(await harness({ result: "timeout" }).send(callback())).toEqual({ status: 503 });
-    expect(await harness({ result: "unreachable", lastSeen: NOW - 119_000 }).send(callback())).toEqual({ status: 503 });
-    expect(await harness({ result: "unreachable", lastSeen: NOW - 121_000 }).send(callback())).toEqual({ status: 200 });
+    expect(await harness({ result: "unreachable", lastSeen: NOW - 599_000 }).send(callback())).toEqual({ status: 503 });
+    expect(await harness({ result: "unreachable", lastSeen: NOW - 601_000 }).send(callback())).toEqual({ status: 200 });
 
     const started = harness({ result: "unreachable", lastSeen: null });
     expect(await started.send(callback())).toEqual({ status: 503 });
-    started.later(121_000);
+    started.later(601_000);
     expect(await started.send(callback())).toEqual({ status: 200 });
+  });
+
+  it("keeps a message written during an update until the box is back", async () => {
+    const state: { result?: DeliveryResult; lastSeen?: number | null } = {
+      result: "unreachable",
+      lastSeen: NOW - 170_000,
+    };
+    const h = harness(state);
+    expect(await h.send(callback())).toEqual({ status: 503 });
+    h.later(60_000);
+    expect(await h.send(callback())).toEqual({ status: 503 });
+    state.result = "acked";
+    h.later(240_000);
+    expect(await h.send(callback())).toEqual({ status: 200 });
+    expect(h.events).toHaveLength(3);
   });
 
   it("logs the machine and the result, and nothing Slack sent", async () => {

@@ -12,7 +12,7 @@ import type { Address, Route } from "./store.js";
 const SIGNATURE_WINDOW_S = 300;
 /** Slack counts a delivery as failed after 3 seconds. */
 const ANSWER_WITHIN_MS = 2_000;
-const UNREACHABLE_WINDOW_MS = 120_000;
+const UNREACHABLE_WINDOW_MS = 600_000;
 const TS_PATTERN = /^\d{1,12}\.\d{1,12}$/;
 
 export interface SlackRequest {
@@ -166,7 +166,7 @@ export function slackWebhook(o: {
     );
     if (result === "timeout") return SEND_AGAIN;
     if (result !== "unreachable") return TAKEN;
-    // Slack tries for about six minutes; a box away for longer than a restart will not take it.
+    // Slack retries after 1 and 5 minutes, so a box away for a long update must keep getting 503.
     const lastSeen = o.relay.lastSeen(route.machine) ?? builtAt;
     return now() - lastSeen <= UNREACHABLE_WINDOW_MS ? SEND_AGAIN : TAKEN;
   }
