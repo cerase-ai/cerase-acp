@@ -202,9 +202,16 @@ describe("linking a Slack workspace to a machine", () => {
     expect(`${consent.origin}${consent.pathname}`).toBe("https://slack.com/oauth/v2/authorize");
     expect(consent.searchParams.get("client_id")).toBe(APP.client_id);
     expect(consent.searchParams.get("redirect_uri")).toBe("https://relay.example.org/hooks/slack/linked");
-    expect(consent.searchParams.get("scope")?.split(",")).toEqual(
-      expect.arrayContaining(["chat:write", "chat:write.customize", "groups:history", "groups:write", "users:read"]),
-    );
+    expect(consent.searchParams.get("scope")?.split(",")).toEqual([
+      "chat:write",
+      "chat:write.customize",
+      "files:read",
+      "files:write",
+      "groups:history",
+      "groups:write",
+      "users:read",
+      "users:read.email",
+    ]);
     const state = consent.searchParams.get("state")!;
 
     const back = await person.returns({ code: w.slack.agreed(TEAM), state });

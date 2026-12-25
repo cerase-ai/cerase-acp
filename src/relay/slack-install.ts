@@ -25,7 +25,6 @@ const SCOPES = [
   "files:read",
   "files:write",
   "groups:history",
-  "groups:read",
   "groups:write",
   "users:read",
   "users:read.email",
