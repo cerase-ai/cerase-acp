@@ -22,7 +22,9 @@ const AgentIdSchema = z
 // `workspace_chat` block, checked when its adapter starts.
 //
 // The substitution / refinement matrix:
-//   channel='discord'        → bot_token required (Discord bot token)
+//   channel='discord'        → bot_token required (Discord bot token);
+//                              with transport='cerase_app' the `discord`
+//                              block and no bot_token (the channel's webhook)
 //   channel='telegram'       → bot_token required (BotFather token)
 //   channel='slack'          → bot_token + slack_app_token required
 //                              (bot token = xoxb-…, app token = xapp-…
@@ -98,6 +100,18 @@ const SlackChannelSchema = z.object({
   icon_url: z.string().optional(),
 });
 
+// Where an assistant on the Cerase app of Discord answers: its own private
+// channel, the channel's webhook, the people it takes orders from there, and
+// the name and portrait its messages carry.
+const DiscordChannelSchema = z.object({
+  channel: z.string().min(1),
+  webhook_id: z.string().min(1),
+  webhook_token: z.string().min(1),
+  name: z.string().min(1),
+  icon_url: z.string().optional(),
+  people: z.array(z.string().min(1)),
+});
+
 const AgentSchema = z
   .object({
     id: AgentIdSchema,
@@ -106,8 +120,9 @@ const AgentSchema = z
     slack_app_token: z.string().optional(),
     // Whose app carries the assistant's chat: its own bot, or the one app
     // Cerase keeps on the relay. With `cerase_app`, `allowed_users` holds the
-    // relay's routes; Telegram then has no token here, and Slack has the
-    // workspace's, the same for every assistant.
+    // relay's routes; Telegram then has no token here, Slack has the
+    // workspace's, the same for every assistant, and Discord has its channel's
+    // webhook in the `discord` block.
     transport: z.enum(["own_app", "cerase_app"]).optional(),
     allowed_users: z.array(z.string().min(1)),
     // Working directory advertised to the ACP child via `session/new`.
@@ -148,6 +163,7 @@ const AgentSchema = z
     workspace_chat: WorkspaceChatAppSchema.optional(),
     teams: TeamsAppSchema.optional(),
     slack: SlackChannelSchema.optional(),
+    discord: DiscordChannelSchema.optional(),
     spawn: z.object({
       command: z.string().min(1),
       args: z.array(z.string()),
@@ -164,7 +180,12 @@ const AgentSchema = z
         });
       }
     };
-    if (agent.transport === "cerase_app" && agent.channel !== "telegram" && agent.channel !== "slack") {
+    if (
+      agent.transport === "cerase_app" &&
+      agent.channel !== "telegram" &&
+      agent.channel !== "slack" &&
+      agent.channel !== "discord"
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["transport"],
@@ -173,7 +194,25 @@ const AgentSchema = z
     }
     switch (agent.channel) {
       case "discord":
-        need("bot_token", "channel='discord' requires bot_token (Discord bot token)");
+        if (agent.transport === "cerase_app") {
+          if (agent.discord === undefined) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["discord"],
+              message: "transport='cerase_app' on channel='discord' requires the discord block",
+            });
+          }
+          if (agent.bot_token !== undefined) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["bot_token"],
+              message:
+                "transport='cerase_app' on channel='discord' takes no bot_token: the webhook is in the discord block",
+            });
+          }
+        } else {
+          need("bot_token", "channel='discord' requires bot_token (Discord bot token)");
+        }
         break;
       case "telegram":
         if (agent.transport !== "cerase_app") {

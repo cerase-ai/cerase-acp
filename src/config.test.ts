@@ -577,6 +577,39 @@ ${extra}`,
   });
 
   it("is refused on a channel the relay does not carry", () => {
-    expect(() => load("discord")).toThrow(/cerase_app/);
+    expect(() => load("workspace_chat")).toThrow(/cerase_app/);
+  });
+
+  it("needs the channel's webhook and no bot token on Discord", () => {
+    const path = join(dir, "discord.yaml");
+    const write = (lines: string[]) => {
+      writeFileSync(
+        path,
+        [
+          "agents:",
+          "  - id: a",
+          "    channel: discord",
+          "    transport: cerase_app",
+          "    allowed_users: [route-1]",
+          "    spawn: { command: docker, args: [] }",
+          ...lines,
+          "session:",
+          "  idle_timeout_minutes: 60",
+          "  max_concurrent: 16",
+        ].join("\n"),
+      );
+      return loadConfig(path, {});
+    };
+    const block = "    discord: { channel: '123', webhook_id: '456', webhook_token: tok, name: Ada, people: ['789'] }";
+    expect(write([block]).agents[0]!.discord).toEqual({
+      channel: "123",
+      webhook_id: "456",
+      webhook_token: "tok",
+      name: "Ada",
+      people: ["789"],
+    });
+    expect(() => write(["    bot_token: tok", block])).toThrow(/bot_token/);
+    expect(() => write([])).toThrow(/discord/);
+    expect(() => write(["    discord: { channel: '123', name: Ada, people: [] }"])).toThrow(/webhook_id/);
   });
 });

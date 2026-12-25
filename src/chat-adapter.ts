@@ -276,6 +276,11 @@ export async function createChatAdapter(
 ): Promise<ChatAdapter> {
   switch (agent.channel) {
     case "discord": {
+      if (agent.transport === "cerase_app") {
+        if (!relayChats) throw new Error(`agent "${agent.id}" is on the Cerase app and this bridge has no relay link`);
+        const { createDiscordRelayAdapter } = await import("./discord-relay-adapter.js");
+        return createDiscordRelayAdapter(agent, dispatcher, relayChats);
+      }
       const { createDiscordAdapter } = await import("./discord-adapter.js");
       return createDiscordAdapter(agent, dispatcher);
     }

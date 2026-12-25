@@ -10,8 +10,9 @@ import type { AgentConfig, BridgeConfig } from "./config.js";
  *                            its ACP children.
  *  - `bot_token_or_spawn`  — channel, bot_token, slack_app_token,
  *                            spawn.command, spawn.args, cwd, mode, model, the
- *                            assistant's Workspace Chat app or the assistant's
- *                            Teams app changed; the adapter is stopped and a
+ *                            assistant's Workspace Chat app, the assistant's
+ *                            Teams app, its Slack channel or its Discord
+ *                            channel changed; the adapter is stopped and a
  *                            new one started, and the agent's ACP children are
  *                            killed (a session is resumed by id, so the person
  *                            sees at most a slower first reply).
@@ -99,7 +100,8 @@ function classifyMutation(prev: AgentConfig, next: AgentConfig): ModifiedClassif
     !sameWorkspaceChatApp(prev.workspace_chat, next.workspace_chat) ||
     // The assistant's Teams app: the adapter holds its credentials and token from start().
     !sameTeamsApp(prev.teams, next.teams) ||
-    !sameSlackChannel(prev.slack, next.slack);
+    !sameSlackChannel(prev.slack, next.slack) ||
+    !sameDiscordChannel(prev.discord, next.discord);
 
   if (allowedUsersChanged && respawnFieldsChanged) return "mixed";
   if (respawnFieldsChanged) return "bot_token_or_spawn";
@@ -125,6 +127,18 @@ function sameTeamsApp(a: AgentConfig["teams"], b: AgentConfig["teams"]): boolean
 function sameSlackChannel(a: AgentConfig["slack"], b: AgentConfig["slack"]): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.channel === b.channel && a.name === b.name && a.icon_url === b.icon_url && setsEqual(a.people, b.people);
+}
+
+function sameDiscordChannel(a: AgentConfig["discord"], b: AgentConfig["discord"]): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.channel === b.channel &&
+    a.webhook_id === b.webhook_id &&
+    a.webhook_token === b.webhook_token &&
+    a.name === b.name &&
+    a.icon_url === b.icon_url &&
+    setsEqual(a.people, b.people)
+  );
 }
 
 function setsEqual(a: string[], b: string[]): boolean {

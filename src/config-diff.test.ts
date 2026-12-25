@@ -173,6 +173,39 @@ describe("diffConfigs", () => {
 
   // An adapter is made for one channel, from that channel's credentials, so a
   // change to either reaches the person only through a new adapter.
+  // The Discord channel block is the assistant's own webhook and channel: the
+  // adapter holds them from start(), so any of them changing has to reach it
+  // through a new adapter.
+  it("classifies a change to an assistant's discord block as `bot_token_or_spawn`", () => {
+    const block: NonNullable<AgentConfig["discord"]> = {
+      channel: "C1",
+      webhook_id: "W1",
+      webhook_token: "T1",
+      name: "Ada",
+      people: ["U1"],
+    };
+    const dc = (overrides: Partial<typeof block>) =>
+      baseAgent("a", {
+        channel: "discord",
+        transport: "cerase_app",
+        bot_token: undefined,
+        discord: { ...block, ...overrides },
+      });
+    for (const change of [
+      { channel: "C2" },
+      { webhook_id: "W2" },
+      { webhook_token: "T2" },
+      { name: "Bea" },
+      { icon_url: "https://box.example.org/a.png" },
+      { people: ["U2"] },
+    ]) {
+      const d = diffConfigs(cfg([dc({})]), cfg([dc(change)]));
+      expect(d.modified).toEqual([{ agentId: "a", classification: "bot_token_or_spawn" }]);
+    }
+    expect(diffConfigs(cfg([dc({})]), cfg([dc({})])).modified).toEqual([]);
+    expect(diffConfigs(cfg([dc({ people: ["U1", "U2"] })]), cfg([dc({ people: ["U2", "U1"] })])).modified).toEqual([]);
+  });
+
   it("classifies a channel change and a slack_app_token rotation as `bot_token_or_spawn`", () => {
     const respawn = [{ agentId: "a", classification: "bot_token_or_spawn" }];
     const slack = baseAgent("a", { channel: "slack", slack_app_token: "xapp-old" });
@@ -204,6 +237,7 @@ describe("diffConfigs", () => {
         tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
       },
       slack: { channel: "G1", people: ["U1"], name: "Ada" },
+      discord: { channel: "C1", webhook_id: "W1", webhook_token: "T1", name: "Ada", people: ["U1"] },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-a", "opencode", "acp"] },
     };
     const after: Omit<Required<AgentConfig>, "id"> = {
@@ -222,6 +256,14 @@ describe("diffConfigs", () => {
         tenant_id: "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
       },
       slack: { channel: "G1", people: ["U1"], name: "Ada", icon_url: "https://box.example.org/a.png" },
+      discord: {
+        channel: "C2",
+        webhook_id: "W2",
+        webhook_token: "T2",
+        name: "Ada",
+        icon_url: "https://box.example.org/a.png",
+        people: ["U2"],
+      },
       spawn: { command: "docker", args: ["exec", "-i", "cerase-b", "opencode", "acp"] },
     };
     for (const field of Object.keys(after) as Array<keyof typeof after>) {
