@@ -928,7 +928,7 @@ describe("relay channels administration port", () => {
     expect(await expectJson(await adminDelete(app, adminToken, "/channels/telegram"), 404)).toEqual({
       error: "unknown_channel",
     });
-    for (const path of ["/channels/discord", "/channels/whatsapp"]) {
+    for (const path of ["/channels/signal", "/channels/whatsapp"]) {
       expect(await expectJson(await adminPut(app, adminToken, path, { token: TELEGRAM_TOKEN }), 404)).toEqual({
         error: "unknown_channel",
       });

@@ -295,6 +295,44 @@ describe("RouteStore", () => {
     await runSyncChanges({ prefix: "reload", reloadMs: 100, blockNotifications: true });
   }, 15000);
 
+  it("tells both copies when a channel is set, changed or dropped and stays quiet on an unchanged reload", async () => {
+    const vault = makeVault();
+    const store1 = await RouteStore.open({ databaseUrl: pg.url, vault, reloadMs: 100, log: testLog });
+    const store2 = await RouteStore.open({ databaseUrl: pg.url, vault, reloadMs: 100, log: testLog });
+    cleanups.push(async () => {
+      await store1.close();
+      await store2.close();
+    });
+    const events1: Array<[string, Record<string, string> | null]> = [];
+    const events2: Array<[string, Record<string, string> | null]> = [];
+    store1.onChannelChanged((channel, credentials) => events1.push([channel, credentials]));
+    store2.onChannelChanged((channel, credentials) => events2.push([channel, credentials]));
+
+    const first = { token: "PLANTED_HOOK_TOKEN_1a2b", bot: "one" };
+    await store1.setChannel("discord", first);
+    await waitFor(() => events1.length === 1 && events2.length === 1, 2000, "first channel change on both copies");
+    expect(events1).toEqual([["discord", first]]);
+    expect(events2).toEqual([["discord", first]]);
+    events1[0]![1]!.token = "changed";
+    expect(store1.channel("discord")).toEqual(first);
+
+    await store1.setChannel("discord", { ...first });
+    await delay(150);
+    expect(events1).toHaveLength(1);
+    expect(events2).toHaveLength(1);
+
+    const second = { token: "PLANTED_HOOK_TOKEN_2b3c", bot: "two" };
+    await store1.setChannel("discord", second);
+    await waitFor(() => events1.length === 2 && events2.length === 2, 2000, "changed channel on both copies");
+    expect(events1[1]).toEqual(["discord", second]);
+    expect(events2[1]).toEqual(["discord", second]);
+
+    await store1.dropChannel("discord");
+    await waitFor(() => events1.length === 3 && events2.length === 3, 2000, "dropped channel on both copies");
+    expect(events1[2]).toEqual(["discord", null]);
+    expect(events2[2]).toEqual(["discord", null]);
+  }, 15000);
+
   it("gives two machines in one chat with different topics their own routes and keeps them apart", async () => {
     const store = await RouteStore.open({ databaseUrl: pg.url, vault: makeVault(), reloadMs: 100, log: testLog });
     cleanups.push(() => store.close());

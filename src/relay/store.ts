@@ -154,6 +154,13 @@ function cloneRoute(route: Route): Route {
   return { ...route, address: { ...route.address } };
 }
 
+function sameCredentials(left: ChannelCredentials, right: ChannelCredentials): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) => Object.hasOwn(right, key) && left[key] === right[key]);
+}
+
 function parseAddress(value: unknown): Address | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
@@ -220,6 +227,7 @@ export class RouteStore implements KeyDirectory, RouteTable {
   private readonly pool: Pool;
   private memory: MemoryState = emptyMemory();
   private readonly removedListeners: Array<(machine: string, keyId: string | null) => void> = [];
+  private readonly channelListeners: Array<(channel: string, credentials: ChannelCredentials | null) => void> = [];
 
   private listener?: Client;
   private listenerReconnectTimer?: NodeJS.Timeout;
@@ -303,6 +311,7 @@ export class RouteStore implements KeyDirectory, RouteTable {
       // The pool is already closed.
     }
     this.removedListeners.length = 0;
+    this.channelListeners.length = 0;
   }
 
   async addMachine(m: { machine: string; company: string }): Promise<void> {
@@ -701,6 +710,10 @@ export class RouteStore implements KeyDirectory, RouteTable {
     this.removedListeners.push(listener);
   }
 
+  onChannelChanged(listener: (channel: string, credentials: ChannelCredentials | null) => void): void {
+    this.channelListeners.push(listener);
+  }
+
   channel(channel: string): ChannelCredentials | null {
     const found = this.memory.channels.get(channel);
     return found ? { ...found } : null;
@@ -759,6 +772,15 @@ export class RouteStore implements KeyDirectory, RouteTable {
         removed.push([entry.machine, keyId]);
       }
     }
+    const changedChannels: Array<[string, ChannelCredentials | null]> = [];
+    for (const [channel, previous] of this.memory.channels) {
+      const following = next.channels.get(channel);
+      if (following === undefined) changedChannels.push([channel, null]);
+      else if (!sameCredentials(previous, following)) changedChannels.push([channel, following]);
+    }
+    for (const [channel, following] of next.channels) {
+      if (!this.memory.channels.has(channel)) changedChannels.push([channel, following]);
+    }
     this.memory = next;
     for (const [machine, keyId] of removed) {
       for (const listener of this.removedListeners) {
@@ -766,6 +788,15 @@ export class RouteStore implements KeyDirectory, RouteTable {
           listener(machine, keyId);
         } catch (error) {
           this.logSafe("relay store onRemoved listener failed", error);
+        }
+      }
+    }
+    for (const [channel, credentials] of changedChannels) {
+      for (const listener of this.channelListeners) {
+        try {
+          listener(channel, credentials === null ? null : { ...credentials });
+        } catch (error) {
+          this.logSafe("relay store onChannelChanged listener failed", error);
         }
       }
     }

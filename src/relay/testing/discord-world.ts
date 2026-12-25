@@ -1,8 +1,9 @@
-// A false Discord on 127.0.0.1: the gateway address endpoint and a WebSocket
-// server that counts identifies and resumes, checks heartbeats, keeps several
-// sessions at once and replays what a resumed session missed.
+// A false Discord on 127.0.0.1: the gateway address endpoint, the application
+// and token endpoints, and a WebSocket server that counts identifies and
+// resumes, checks heartbeats, keeps several sessions at once and replays what
+// a resumed session missed.
 
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
 
@@ -13,8 +14,18 @@ export interface DiscordStartLimit {
   max_concurrency: number;
 }
 
+export interface DiscordApplication {
+  id: string;
+  name: string;
+  flags: number;
+  botUsername: string | null;
+}
+
 export interface DiscordWorldOptions {
   token?: string;
+  clientId?: string;
+  clientSecret?: string;
+  application?: Partial<DiscordApplication>;
   heartbeatIntervalMs?: number;
   startLimit?: Partial<DiscordStartLimit>;
   cleanups?: Array<() => unknown>;
@@ -56,7 +67,15 @@ function sendJson(ws: WebSocket, frame: Record<string, unknown>): void {
 }
 
 export async function discordWorld(options: DiscordWorldOptions = {}) {
-  const token = options.token ?? "test-bot-token";
+  let token = options.token ?? "test-bot-token";
+  const clientId = options.clientId ?? "123456789012345678";
+  const clientSecret = options.clientSecret ?? "test-client-secret-1234567890";
+  let application: DiscordApplication = {
+    id: options.application?.id ?? clientId,
+    name: options.application?.name ?? "Cerase",
+    flags: options.application?.flags ?? 1 << 18,
+    botUsername: options.application?.botUsername === undefined ? "cerase_bot" : options.application.botUsername,
+  };
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 50;
   let startLimit: DiscordStartLimit = {
     total: 1000,
@@ -66,6 +85,15 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     ...options.startLimit,
   };
   const botFailures: Array<number | "network"> = [];
+  const applicationFailures: Array<number | "network"> = [];
+  const tokenFailures: Array<number | "network"> = [];
+  const applicationRequests: Array<{ url: string; authorization: string | undefined }> = [];
+  const tokenRequests: Array<{
+    url: string;
+    authorization: string | undefined;
+    contentType: string | undefined;
+    body: string;
+  }> = [];
   const active: Conn[] = [];
   const sessions = new Map<string, Session>();
   const closeCodes: number[] = [];
@@ -155,7 +183,13 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
     }
   }
 
-  const server = createServer((request, response) => {
+  async function readBody(request: IncomingMessage): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  async function handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     if (request.method === "GET" && pathname.endsWith("/gateway/bot")) {
       botCalls += 1;
@@ -177,8 +211,87 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
       response.end(JSON.stringify({ url: url(), shards: 1, session_start_limit: startLimit }));
       return;
     }
+    if (request.method === "GET" && pathname.endsWith("/applications/@me")) {
+      applicationRequests.push({
+        url: request.url ?? "",
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+      });
+      const failure = applicationFailures.shift();
+      if (failure === "network") {
+        request.socket.destroy();
+        return;
+      }
+      if (typeof failure === "number") {
+        response.writeHead(failure, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "error" }));
+        return;
+      }
+      if (request.headers.authorization !== `Bot ${token}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ message: "401: Unauthorized" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          id: application.id,
+          name: application.name,
+          flags: application.flags,
+          ...(application.botUsername !== null ? { bot: { id: "1", username: application.botUsername } } : {}),
+        }),
+      );
+      return;
+    }
+    if (request.method === "POST" && pathname.endsWith("/oauth2/token")) {
+      const body = await readBody(request);
+      tokenRequests.push({
+        url: request.url ?? "",
+        authorization: typeof request.headers.authorization === "string" ? request.headers.authorization : undefined,
+        contentType: typeof request.headers["content-type"] === "string" ? request.headers["content-type"] : undefined,
+        body,
+      });
+      const failure = tokenFailures.shift();
+      if (failure === "network") {
+        request.socket.destroy();
+        return;
+      }
+      if (typeof failure === "number") {
+        response.writeHead(failure, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "error" }));
+        return;
+      }
+      const basic = Buffer.from(`${clientId}:${clientSecret}`, "utf8").toString("base64");
+      if (request.headers.authorization !== `Basic ${basic}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "invalid_client" }));
+        return;
+      }
+      const form = new URLSearchParams(body);
+      if (form.get("grant_type") !== "client_credentials" || form.get("scope") !== "identify") {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "invalid_request" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          access_token: "test-access-token",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "identify",
+        }),
+      );
+      return;
+    }
     response.writeHead(404);
     response.end();
+  }
+
+  const server = createServer((request, response) => {
+    void handleHttp(request, response).catch(() => {
+      if (!response.headersSent) response.writeHead(500);
+      if (!response.writableEnded) response.end();
+    });
   });
 
   const wss = new WebSocketServer({ server });
@@ -290,7 +403,32 @@ export async function discordWorld(options: DiscordWorldOptions = {}) {
   if (options.cleanups) options.cleanups.push(() => close());
 
   return {
-    token,
+    get token() {
+      return token;
+    },
+    setToken(next: string): void {
+      token = next;
+    },
+    get clientId() {
+      return clientId;
+    },
+    get clientSecret() {
+      return clientSecret;
+    },
+    get application() {
+      return { ...application };
+    },
+    setApplication(next: Partial<DiscordApplication>): void {
+      application = { ...application, ...next };
+    },
+    failNextApplication(status: number | "network"): void {
+      applicationFailures.push(status);
+    },
+    failNextToken(status: number | "network"): void {
+      tokenFailures.push(status);
+    },
+    applicationRequests,
+    tokenRequests,
     get apiBase() {
       return `http://127.0.0.1:${port}`;
     },

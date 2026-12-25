@@ -6,6 +6,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { Pool } from "pg";
 import type { Logger } from "pino";
 import { makeLogger } from "../logger.js";
+import { checkDiscordApp, discordInbound } from "./discord.js";
+import { discordGateway } from "./discord-gateway.js";
 import { fileTransfers } from "./files.js";
 import { type ChannelApi, guardedVendor } from "./guard.js";
 import { linkOperations, telegramLinking } from "./linking.js";
@@ -32,6 +34,7 @@ export interface StartRelayOptions {
   log?: Logger;
   telegramBaseUrl?: string;
   slackBaseUrl?: string;
+  discordBaseUrl?: string;
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -46,6 +49,12 @@ const SLACK_APP_PATTERNS: Record<string, RegExp> = {
   client_secret: /^[0-9a-f]{32}$/,
   signing_secret: /^[0-9a-f]{32}$/,
 };
+const DISCORD_APP_PATTERNS: Record<string, RegExp> = {
+  token: /^[A-Za-z0-9_.-]{50,120}$/,
+  client_id: /^\d{17,20}$/,
+  client_secret: /^[A-Za-z0-9_-]{20,64}$/,
+};
+const DISCORD_INTENTS = 1 | 512 | 32768;
 const PACER_CALLS_PER_SECOND = 25;
 const PACER_SHARE = 0.5;
 const PACER_MAX_WAITING = 200;
@@ -249,6 +258,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
   let publicServer: Server | undefined;
   let adminServer: Server | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let stopDiscordOnFailure: (() => Promise<void>) | undefined;
 
   try {
     const adminPool = new Pool({
@@ -394,6 +404,56 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       log,
     });
 
+    let discordSession: { token: string; gateway: ReturnType<typeof discordGateway> } | null = null;
+    let discordSync: Promise<void> = Promise.resolve();
+
+    function stopDiscordSession(): Promise<void> {
+      const session = discordSession;
+      discordSession = null;
+      if (session === null) return Promise.resolve();
+      return session.gateway.stop().catch(() => {});
+    }
+    stopDiscordOnFailure = stopDiscordSession;
+
+    function syncDiscordGateway(): Promise<void> {
+      discordSync = discordSync
+        .then(async () => {
+          if (stopped) return;
+          const credentials = store.channel("discord");
+          const token =
+            credentials !== null && typeof credentials.token === "string" && credentials.token.length > 0
+              ? credentials.token
+              : null;
+          if (draining || token === null) {
+            await stopDiscordSession();
+            return;
+          }
+          if (discordSession !== null && discordSession.token === token) return;
+          await stopDiscordSession();
+          if (stopped || draining) return;
+          const gateway = discordGateway({
+            token,
+            intents: DISCORD_INTENTS,
+            onDispatch: discordInbound({
+              store: { routeAt: (address) => store.routeAt(address) },
+              relay: { deliver: (event) => currentRelay.deliver(event) },
+              log,
+            }),
+            ...(options.discordBaseUrl !== undefined ? { apiBase: options.discordBaseUrl } : {}),
+            log,
+          });
+          discordSession = { token, gateway };
+          gateway.start();
+        })
+        .catch(() => {});
+      return discordSync;
+    }
+
+    store.onChannelChanged((channel) => {
+      if (channel === "discord") void syncDiscordGateway();
+    });
+    await syncDiscordGateway();
+
     store.onRemoved((machine, keyId) => {
       if (keyId === null) {
         cacheVersion += 1;
@@ -513,6 +573,60 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       }
       res.writeHead(page.status, page.headers);
       res.end(page.html);
+    }
+
+    async function handleDiscordApp(method: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+      if (method === "DELETE") {
+        const known = store.channel("discord") !== null;
+        if (known) await store.dropChannel("discord");
+        if (known) sendEmpty(res, 204);
+        else sendJson(res, 404, { error: "unknown_channel" });
+        return;
+      }
+      const read = await readJsonObject(req);
+      if (!read.ok) {
+        sendJson(res, read.status, { error: read.status === 413 ? "too_large" : "invalid" });
+        return;
+      }
+      const names = Object.keys(DISCORD_APP_PATTERNS);
+      const given = Object.entries(read.value).filter(
+        (entry): entry is [string, string] =>
+          typeof entry[1] === "string" && (DISCORD_APP_PATTERNS[entry[0]]?.test(entry[1]) ?? false),
+      );
+      if (given.length !== names.length || Object.keys(read.value).length !== names.length) {
+        sendJson(res, 400, { error: "invalid" });
+        return;
+      }
+      if (!settings.publicUrl) {
+        sendJson(res, 409, { error: "no_public_url" });
+        return;
+      }
+      const app = Object.fromEntries(given);
+      let checked: Awaited<ReturnType<typeof checkDiscordApp>>;
+      try {
+        checked = await checkDiscordApp(
+          { token: app.token!, clientId: app.client_id!, clientSecret: app.client_secret! },
+          options.discordBaseUrl,
+        );
+      } catch {
+        sendJson(res, 502, { error: "vendor_unavailable" });
+        return;
+      }
+      if (checked === "refused") {
+        sendJson(res, 400, { error: "refused" });
+        return;
+      }
+      if (checked === "no_message_content") {
+        sendJson(res, 400, { error: "no_message_content" });
+        return;
+      }
+      await store.setChannel("discord", {
+        token: app.token!,
+        client_id: app.client_id!,
+        client_secret: app.client_secret!,
+        bot: checked.bot,
+      });
+      sendJson(res, 200, { channel: "discord", bot: checked.bot });
     }
 
     async function handleSlackApp(method: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -726,6 +840,17 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
             list.push(entry);
           }
           if (store.channel("slack") !== null) list.push({ channel: "slack" });
+          const discord = store.channel("discord");
+          if (discord !== null) {
+            const state = discordSession?.gateway.state() ?? null;
+            const entry: Record<string, string> = {
+              channel: "discord",
+              status: state?.status ?? "stopped",
+            };
+            if (typeof discord.bot === "string") entry.bot = discord.bot;
+            if (state?.reason) entry.reason = state.reason;
+            list.push(entry);
+          }
           sendJson(res, 200, list);
           return;
         }
@@ -746,6 +871,16 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
         if (channel === "slack" && (method === "PUT" || method === "DELETE")) {
           try {
             await handleSlackApp(method, req, res);
+          } catch (error) {
+            const answer = storeErrorAnswer(error);
+            if (!answer) throw error;
+            sendJson(res, answer.status, { error: answer.error });
+          }
+          return;
+        }
+        if (channel === "discord" && (method === "PUT" || method === "DELETE")) {
+          try {
+            await handleDiscordApp(method, req, res);
           } catch (error) {
             const answer = storeErrorAnswer(error);
             if (!answer) throw error;
@@ -898,7 +1033,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       drain(): Promise<void> {
         if (!drainPromise) {
           draining = true;
-          drainPromise = currentRelay.drain();
+          drainPromise = Promise.all([currentRelay.drain(), stopDiscordSession()]).then(() => undefined);
         }
         return drainPromise;
       },
@@ -910,6 +1045,8 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
           refreshTimer = undefined;
         }
         stopping = (async () => {
+          await discordSync;
+          await stopDiscordSession();
           await currentRelay.stop();
           await closeServer(publicHttp);
           await closeServer(adminHttp);
@@ -928,6 +1065,7 @@ export async function startRelay(options: StartRelayOptions): Promise<RelayApp> 
       clearInterval(refreshTimer);
       refreshTimer = undefined;
     }
+    if (stopDiscordOnFailure) await stopDiscordOnFailure().catch(() => {});
     if (relay) await relay.stop().catch(() => {});
     if (publicServer) await closeServer(publicServer);
     if (adminServer) await closeServer(adminServer);
