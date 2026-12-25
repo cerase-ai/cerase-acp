@@ -32,7 +32,10 @@ which the box cannot change, is shown before consent, and a workspace or a chat 
 refused to another. **Verify:** `src/relay/linking.test.ts` («names the company in the chat, shows the account to
 the machine, and opens the chat only once both said yes», «ends the link when the person in the chat says it was
 not them»), `src/relay/slack-install.test.ts` («names the company, asks Slack for consent, and gives the token to
-the machine once», «refuses a workspace that belongs to another machine, and lets its own machine link it again»).
+the machine once», «refuses a workspace that belongs to another machine, and lets its own machine link it again»),
+`src/relay/discord-install.test.ts` («names the company, asks Discord for consent with the server permissions, and
+binds the server once», «refuses a server bound to another machine, does not make the bot leave, and lets its own
+machine link it again»).
 
 ### T-LINK-2 — B10, spoofing
 
@@ -42,9 +45,11 @@ Somebody uses a link meant for another person. **Control:** a link is valid once
 browser that opened it, and a chat opens only after the signed-in person confirms it. **Verify:**
 `src/relay/linking.test.ts` («refuses an expired, a used and an invented code with the same words», «takes the
 answer only from the chat that opened the code»), `src/relay/slack-install.test.ts` («refuses a return without the
-cookie, or with another browser's, before it asks Slack anything», «refuses a link another browser already opened,
-a made-up one, and one that expired»), `src/relay/store.test.ts` («uses a link code once, only on its channel and
-only within ten minutes, and once under twenty uses»).
+cookie, or with another browser's, before it asks Slack anything», «refuses a link another browser already opened, a
+made-up one, and one that expired»), `src/relay/discord-install.test.ts` («refuses a return without the cookie, or
+with another browser's, before it asks Discord anything», «refuses another browser's link, a made-up one, and one
+that expired», «refuses a code or state of one kind by the other»), `src/relay/store.test.ts` («uses a link code
+once, only on its channel and only within ten minutes, and once under twenty uses»).
 
 ### T-BOX-1 — B11, spoofing
 
@@ -63,11 +68,15 @@ Asset: another customer's chat. STRIDE: elevation of privilege.
 
 A box under somebody else's control writes, edits, deletes or reads a file in a chat that is not its own.
 **Control:** the route's owner is checked on every operation, vendor ids leave the relay only as sealed references
-bound to their route, and the operations are a fixed list. **Verify:** `src/relay/server.test.ts` («refuses an
+bound to their route, and the operations are a fixed list. A Discord webhook the box asks to delete is read from
+Discord first and must be in the channel of the box's own route. **Verify:** `src/relay/server.test.ts` («refuses an
 operation on another machine's route and on a missing route alike, without calling the vendor»),
 `src/relay/guard.test.ts` («keeps two machines in one chat apart, refuses foreign refs and ids, and returns only
 refs», «refuses a message or a file named without its ref»), `src/relay/files.test.ts` («gives one machine's file to
-no other, and nothing without a ticket or to a machine whose chat was removed»).
+no other, and nothing without a ticket or to a machine whose chat was removed»), `src/relay/discord-install.test.ts`
+(«refuses machine B in machine A's server and a user outside the server», «refuses to delete another channel's
+webhook and leaves both routes alone», «reads missed messages for this machine's Discord route only, with a valid
+after id»).
 
 ### T-BOX-3 — B11, information disclosure
 
@@ -104,14 +113,15 @@ file that is larger than the machine asked for»).
 
 Asset: tokens, message text, chat and workspace ids. STRIDE: information disclosure.
 
-A secret or a text is written to a log or an error, or a copy of the database names who writes to whom.
-**Control:** vendor addresses and bodies are removed before logging; no message is stored; ids are kept as keyed
-hashes and sealed values. **Verify:** `src/relay/store.test.ts` («keeps no workspace, chat, topic or link code
-readable in any row of any table», «keeps every planted id, code and key out of the captured logs and errors»),
+A secret or a text is written to a log or an error, or a copy of the database names who writes to whom. **Control:**
+vendor addresses and bodies are removed before logging; no message is stored; ids are kept as keyed hashes and
+sealed values. **Verify:** `src/relay/store.test.ts` («keeps no workspace, chat, topic or link code readable in any
+row of any table», «keeps every planted id, code and key out of the captured logs and errors»),
 `src/relay/channels.test.ts` («delivers a hook update to the box and sends the box's reply to Telegram without
 leaking secrets»), `src/relay/telegram.test.ts` («logs one info line per routed update with machine, channel, result
 and duration, and no private data»), `src/relay/slack.test.ts` («logs the machine and the result, and nothing Slack
-sent»), `src/relay/app.test.ts` («never logs the admin token, a key or the database password»).
+sent»), `src/relay/discord.test.ts` («keeps the token, client secret, message text and Discord ids out of the
+logs»), `src/relay/app.test.ts` («never logs the admin token, a key or the database password»).
 
 ### T-ADMIN-1 — B11, elevation of privilege
 
