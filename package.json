@@ -23,7 +23,7 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.29.0",
     "@slack/bolt": "^4.7.3",
-    "discord.js": "^14.28.1",
+    "discord.js": "^14.29.0",
     "google-auth-library": "^11.4.1",
     "pg": "^8.23.1",
     "pino": "^10.4.0",
@@ -33,7 +33,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
