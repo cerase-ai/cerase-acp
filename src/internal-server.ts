@@ -20,8 +20,9 @@
 // message arriving meanwhile waits for it; after the 202 the bridge has the
 // session write the summary through `/compact` in the session's queue, and its
 // text goes to the rolling summary, never to the chat. The route answers 404
-// when the bridge holds no live session with that id, a session it only
-// remembers to resume included.
+// when the bridge neither holds nor remembers that session for the pair; a
+// session it only remembers to resume is resumed for the summary, and no new
+// session is started in its place.
 //
 // The inject route runs `dispatcher.handleMessage(agent_id, user_id, text)` as
 // if the user had sent it, optionally posting a deterministic heads-up first. The
@@ -313,13 +314,13 @@ async function closeNotice(dispatcher: Dispatcher, body: unknown, res: ServerRes
  * `POST /internal/summarise`: `{agent_id, user_id, session_id}`. Asks the
  * bridge to summarise the person's idle session. 400 for a body missing one of
  * the three non-empty strings, 403 for a user outside the agent's allowlist,
- * 404 when the bridge holds no live session with that id, a session it only
- * remembers to resume included, 409 while a turn of the conversation runs or a
- * message of it waits, and 202 once accepted. After the 202 the bridge has the
- * session write the summary through `/compact` in the session's queue, and its
- * text goes to the rolling summary, never to the chat. The write's failure is
- * logged here because the caller has already been told the summary was
- * accepted.
+ * 404 when the bridge neither holds nor remembers a session with that id for
+ * the pair, 409 while a turn of the conversation runs or a message of it
+ * waits, and 202 once accepted. After the 202 the bridge has the session write
+ * the summary through `/compact` in the session's queue, resuming the
+ * remembered session when its process has ended, and its text goes to the
+ * rolling summary, never to the chat. The write's failure is logged here
+ * because the caller has already been told the summary was accepted.
  */
 async function summarise(opts: InternalServerOptions, body: unknown, res: ServerResponse): Promise<void> {
   const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};

@@ -131,6 +131,8 @@ interface Harness {
 interface HarnessOptions {
   allowedUsers?: string[];
   realSummary?: boolean;
+  loadSession?: boolean;
+  loadFails?: boolean;
 }
 
 async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -158,6 +160,8 @@ async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
             `FAKE_MODEL_LOG=${modelLog}`,
             `FAKE_PROMPT_LOG=${promptLog}`,
             `FAKE_SESSION_LOG=${sessionLog}`,
+            ...(options.loadSession ? ["FAKE_LOAD_SESSION=1"] : []),
+            ...(options.loadFails ? ["FAKE_LOAD_FAILS=1"] : []),
             "node",
             FAKE_CHILD,
           ],
@@ -690,8 +694,8 @@ describe("a summary the bridge writes for the control-plane", { timeout: 15_000 
     },
   );
 
-  specTest("ACP-TURN-051", "refuses a session it only remembers to resume", async (row) => {
-    harness = await makeHarness({ realSummary: true });
+  specTest("ACP-TURN-051", "summarises a session it only remembers to resume", async (row) => {
+    harness = await makeHarness({ realSummary: true, loadSession: true });
     const h = harness;
     const { dispatcher, manager } = h;
 
@@ -708,17 +712,81 @@ describe("a summary the bridge writes for the control-plane", { timeout: 15_000 
       user_id: "111",
       session_id: sessionId,
     });
+    expect(status).toBe(202);
+    expect(body).toEqual({ status: "accepted" });
+
+    await h.waitUntil(() => h.summaries.length === 1, "the summary to reach the rolling summary");
+    expect(manager.currentSessionId("doc-qa", "111")).toBe(sessionId);
+    expect(h.summaries).toEqual([["doc-qa", "answer to: /compact"]]);
+    expect(h.sent.some((text) => text.includes(SUMMARY_COMMAND))).toBe(false);
+    expect(h.sent.some((text) => text.includes("answer to: /compact"))).toBe(false);
+
+    expect(await dispatcher.handleMessage("doc-qa", "111", "second")).toEqual({ ok: true });
+    expect(h.prompts()).toEqual(["first", SUMMARY_COMMAND, "second"]);
+    expect(answers(h.sent)).toEqual(["answer to: first", "answer to: second"]);
+    expect(manager.currentSessionId("doc-qa", "111")).toBe(sessionId);
+
+    const resumed = manager.currentSessionId("doc-qa", "111") === sessionId;
+    const n = h.prompts().filter((text) => text === SUMMARY_COMMAND).length;
+    const kept = h.summaries.some(([, summary]) => summary === "answer to: /compact");
+    const inChat = h.sent.some((text) => text.includes(SUMMARY_COMMAND));
+    const observed = `the bridge answers ${status} ${body.status}, ${resumed ? "resumes that session" : "starts another session"} and writes its summary ${n === 1 ? "once" : `${n} times`}, ${inChat || !kept ? "in the chat" : "out of the chat"}`;
+    expect(observed).toBe(row.expect);
+  });
+
+  it("keeps a remembered session when its resume fails and answers the next message", async () => {
+    harness = await makeHarness({ realSummary: true, loadSession: true, loadFails: true });
+    const h = harness;
+    const { dispatcher, manager } = h;
+
+    expect(await dispatcher.handleMessage("doc-qa", "111", "first")).toEqual({ ok: true });
+    const sessionId = manager.currentSessionId("doc-qa", "111");
+    manager.killAgentSessions("doc-qa");
+    expect(manager.activeSessionCount()).toBe(0);
+    expect(manager.resumableSessionCount()).toBe(1);
+
+    const { status, body } = await h.summarise({
+      agent_id: "doc-qa",
+      user_id: "111",
+      session_id: sessionId,
+    });
+    expect(status).toBe(202);
+    expect(body).toEqual({ status: "accepted" });
+
+    await sleep(100);
+    await h.waitUntil(() => manager.turnsInFlight("doc-qa") === 0, "the failed resume to settle");
+    expect(h.prompts()).toEqual(["first"]);
+    expect(h.summaries).toEqual([]);
+    expect(manager.activeSessionCount()).toBe(0);
+    expect(manager.resumableSessionCount()).toBe(1);
+
+    expect(await dispatcher.handleMessage("doc-qa", "111", "second")).toEqual({ ok: true });
+    expect(answers(h.sent)).toEqual(["answer to: first", "answer to: second"]);
+  });
+
+  it("answers 404 for a session that is neither held nor remembered after the process ended", async () => {
+    harness = await makeHarness({ realSummary: true, loadSession: true });
+    const h = harness;
+    const { dispatcher, manager } = h;
+
+    expect(await dispatcher.handleMessage("doc-qa", "111", "first")).toEqual({ ok: true });
+    manager.killAgentSessions("doc-qa");
+    expect(manager.activeSessionCount()).toBe(0);
+    expect(manager.resumableSessionCount()).toBe(1);
+
+    const { status, body } = await h.summarise({
+      agent_id: "doc-qa",
+      user_id: "111",
+      session_id: "ses_not_this_one",
+    });
     expect(status).toBe(404);
     expect(body).toEqual({ error: "unknown_session" });
 
-    await sleep(300);
+    await sleep(100);
     expect(manager.activeSessionCount()).toBe(0);
+    expect(manager.resumableSessionCount()).toBe(1);
     expect(h.prompts()).toEqual(["first"]);
     expect(h.summaries).toEqual([]);
-
-    const started = manager.activeSessionCount() > 0 || h.prompts().length > 1;
-    const observed = `the bridge answers ${status} ${body.error} and ${started ? "starts a session" : "starts no session"}`;
-    expect(observed).toBe(row.expect);
   });
 
   specTest("ACP-TURN-052", "ends no session before the summary is written when the bridge stops", async (row) => {

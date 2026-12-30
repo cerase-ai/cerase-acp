@@ -1037,7 +1037,7 @@ export class Dispatcher {
    * call, with nothing able to run in between.
    */
   askForSummary(agentId: string, userId: string, sessionId: string): SummaryRequest {
-    if (!this.deps.sessionManager.holdsSession(agentId, userId, sessionId)) {
+    if (!this.deps.sessionManager.canSummarise(agentId, userId, sessionId)) {
       return { accepted: false, reason: "unknown_session" };
     }
     const key = `${agentId}:${userId}`;

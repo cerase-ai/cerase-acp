@@ -387,6 +387,13 @@ export interface PromptOptions {
    * join it (see `workInProgress`).
    */
   writesSummary?: boolean;
+  /**
+   * The session this prompt may run in and no other: a spawn resumes exactly
+   * this session and fails when it cannot, and the prompt is refused unless
+   * the session it reaches is this one. Used by `writeSummary`, so a summary
+   * is never written into a new or different session.
+   */
+  onlySession?: string;
 }
 
 /**
@@ -1044,9 +1051,6 @@ export class SessionManager {
    * exists and is not closed, not closed by the bridge, its connection is not
    * aborted, and its id is the one named. Reads memory only, so a caller can
    * ask it without waiting on the session.
-   *
-   * A session only remembered to resume is not held: summarising it would mean
-   * resuming it, and a failed resume would summarise a fresh empty session.
    */
   holdsSession(agentId: string, userId: string, sessionId: string): boolean {
     if (sessionId === "") return false;
@@ -1057,14 +1061,38 @@ export class SessionManager {
   }
 
   /**
-   * Have the pair's live session write the summary of its history, through
+   * Whether `sessionId` is a session this pair can be asked to summarise: the
+   * live session it holds, or one it remembers to resume when no usable live
+   * entry exists and no spawn is in flight. A live entry with another id is
+   * not it. An entry that is closed, closed by the bridge or aborted counts as
+   * remembered with its own id unless it was let go as outgrown. Reads memory
+   * only.
+   */
+  canSummarise(agentId: string, userId: string, sessionId: string): boolean {
+    if (sessionId === "") return false;
+    if (this.holdsSession(agentId, userId, sessionId)) return true;
+    const key = sessionKey(agentId, userId);
+    if (this.inFlightSpawns.has(key)) return false;
+    const entry = this.entries.get(key);
+    if (entry) {
+      if (entry.closed || entry.closedByBridge || entry.connection.signal.aborted) {
+        return !entry.outgrown && entry.sessionId === sessionId;
+      }
+      return false;
+    }
+    return this.resumableSessions.get(key) === sessionId;
+  }
+
+  /**
+   * Have the pair's session write the summary of its history, through
    * opencode's own command, queued behind any prompt on it, and resolve with
-   * the summary's text. Never starts or resumes a session to do it: when the
-   * pair's live session is not `sessionId` it rejects and sends nothing.
+   * the summary's text. When the pair's process has ended, the session it
+   * remembers is resumed for the summary and no new session is started; when
+   * the pair's session is not `sessionId` it rejects and sends nothing.
    */
   writeSummary(agentId: string, userId: string, sessionId: string): Promise<string> {
-    if (!this.holdsSession(agentId, userId, sessionId)) {
-      return Promise.reject(new Error(`the pair's session ${sessionId} is no longer live`));
+    if (!this.canSummarise(agentId, userId, sessionId)) {
+      return Promise.reject(new Error(`the pair's session ${sessionId} is neither live nor remembered`));
     }
     let summary = "";
     return this.prompt(
@@ -1076,7 +1104,7 @@ export class SessionManager {
           summary += update.content.text;
         }
       },
-      { writesSummary: true },
+      { writesSummary: true, onlySession: sessionId },
     ).then(() => summary);
   }
 
@@ -1167,7 +1195,7 @@ export class SessionManager {
       // the conversation across two sessions.
       let pending = this.inFlightSpawns.get(key);
       if (!pending) {
-        pending = this.spawnAndInit(agent, userId);
+        pending = this.spawnAndInit(agent, userId, options?.onlySession);
         this.inFlightSpawns.set(key, pending);
         // This finally-chain is a SECOND consumer of `pending`.
         // If spawnAndInit rejects (a child dies mid-handshake, an EPIPE on a
@@ -1203,6 +1231,10 @@ export class SessionManager {
       this.entries.set(key, entry);
     }
 
+    if (options?.onlySession !== undefined && entry.sessionId !== options.onlySession) {
+      throw new Error(`the session to summarise is ${options.onlySession}, not ${entry.sessionId}`);
+    }
+
     if (options?.opensTurn) {
       await this.settleSummary(agent, userId, entry, options);
       // The summary may have ended the session it was written in, and a
@@ -1218,6 +1250,9 @@ export class SessionManager {
       // does not now. A turn queued behind one whose session the bridge ended
       // never gets here: see flushQueue.
       if (options?.opensTurn && this.stopping) throw new BridgeStoppingError();
+      if (options?.onlySession !== undefined && entry!.sessionId !== options.onlySession) {
+        throw new Error(`the session to summarise is ${options.onlySession}, not ${entry!.sessionId}`);
+      }
       // Track when the last sessionUpdate landed so we can drain
       // post-resolve chunks. Workaround for opencode upstream issue
       // #17505 / #25421: ACP `agent_message_chunk` frames sometimes
@@ -1622,7 +1657,7 @@ export class SessionManager {
     );
   }
 
-  private async spawnAndInit(agent: AgentConfig, userId: string): Promise<SessionEntry> {
+  private async spawnAndInit(agent: AgentConfig, userId: string, onlySession?: string): Promise<SessionEntry> {
     logger.info({ agentId: agent.id, userId, command: agent.spawn.command }, "spawning ACP child");
     const spawnedAt = Date.now();
     const child = this.spawnFn(agent.spawn.command, agent.spawn.args);
@@ -1716,7 +1751,30 @@ export class SessionManager {
       // modes it can run in. Both carry the advertisement and only one of
       // them runs, so it is captured here rather than re-derived later.
       let advertisement: ModeAdvertisement | undefined;
-      if (previousSessionId && init.agentCapabilities?.loadSession) {
+      if (onlySession !== undefined) {
+        // The summary must land in the session asked for, never in a new one:
+        // every way the resume can fail ends the handshake instead of starting
+        // cold, and the remembered id is kept so the next try can resume it.
+        if (!init.agentCapabilities?.loadSession) {
+          throw new Error(`the agent does not offer session/load — session ${onlySession} cannot be resumed`);
+        }
+        if (previousSessionId !== onlySession) {
+          throw new Error(`the remembered session is ${previousSessionId ?? "none"}, not ${onlySession}`);
+        }
+        try {
+          advertisement = await connection.loadSession({
+            sessionId: onlySession,
+            cwd: agent.cwd,
+            mcpServers: [],
+          });
+          resumed = onlySession;
+          logger.info({ agentId: agent.id, userId, sessionId: onlySession }, "resumed the session asked for");
+        } catch (loadErr) {
+          throw new Error(
+            `session ${onlySession} could not be loaded: ${loadErr instanceof Error ? loadErr.message : String(loadErr)}`,
+          );
+        }
+      } else if (previousSessionId && init.agentCapabilities?.loadSession) {
         try {
           advertisement = await connection.loadSession({
             sessionId: previousSessionId,
@@ -1768,6 +1826,11 @@ export class SessionManager {
               `the resumed session's model ${restored ?? "(not reported)"} was set back to ${agent.model}`,
             );
           } catch (modelErr) {
+            if (onlySession !== undefined) {
+              throw new Error(
+                `the resumed session's model could not be set back: ${modelErr instanceof Error ? modelErr.message : String(modelErr)}`,
+              );
+            }
             this.resumableSessions.forget(resumeKey, resumed);
             logger.warn(
               {
@@ -1793,6 +1856,9 @@ export class SessionManager {
       if (resumed) {
         sessionId = resumed;
       } else {
+        if (onlySession !== undefined) {
+          throw new Error(`session ${onlySession} could not be resumed and no new session may replace it`);
+        }
         const created = await connection.newSession({
           cwd: agent.cwd,
           mcpServers: [],
